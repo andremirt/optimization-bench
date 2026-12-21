@@ -169,7 +169,7 @@ jobs:
             echo "OB_SIF_IMAGE=${OB_OCI_IMAGE}-sif"
             echo "OB_SIF_TAG=${OB_TARGET}-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             echo "APPTAINER_TMPDIR=$OB_PUBLICATION_DIR/tmp"
-            echo "APPTAINER_AUTHFILE=$OB_PUBLICATION_DIR/registry-auth.json"
+            echo "APPTAINER_AUTH_FILE=$OB_PUBLICATION_DIR/registry-auth.json"
           } >> "$GITHUB_ENV"
 
       - name: Install fixed publication tools
