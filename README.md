@@ -1,6 +1,34 @@
+<!-- omit in toc -->
 # GEMM Optimization Bench
 
 A Dockerized marimo notebook for profiling **GEMM (General Matrix Multiplication)** workloads across multiple implementation strategies and hardware configurations.
+
+- [Features](#features)
+- [Notebook execution and development](#notebook-execution-and-development)
+- [Image builds and publication](#image-builds-and-publication)
+  - [Image targets](#image-targets)
+  - [Local Docker build](#local-docker-build)
+  - [GitHub Actions](#github-actions)
+- [Docker deployment](#docker-deployment)
+  - [Image selection](#image-selection)
+  - [Development modes](#development-modes)
+  - [Local cleanup](#local-cleanup)
+- [Kubernetes deployment](#kubernetes-deployment)
+  - [Image selection](#image-selection-1)
+  - [Initial deployment](#initial-deployment)
+  - [Development modes](#development-modes-1)
+  - [Notebook access](#notebook-access)
+  - [Profiling](#profiling)
+  - [Stop the deployment](#stop-the-deployment)
+  - [Cleanup](#cleanup)
+- [Slurm deployment](#slurm-deployment)
+  - [Image selection](#image-selection-2)
+  - [Interactive session](#interactive-session)
+  - [Development modes](#development-modes-2)
+  - [Batch submission and automation](#batch-submission-and-automation)
+  - [Notebook access](#notebook-access-1)
+- [License](#license)
+
 
 ## Features
 
@@ -11,140 +39,19 @@ A Dockerized marimo notebook for profiling **GEMM (General Matrix Multiplication
   - Fortran with naive/optimized custom kernels with compiler support for gfortran, flang and ifx
   - C++ with naive/optimized custom kernels with compiler support for gcc, clang and icx
 - *GPU support to be added*
-- Kubernetes deployment support
 
-## Quick Start
 
-### Recommended setup
+> [!WARNING]
+> These instructions outline a path towards automated deployments. Proceed with caution when extending them into CI/CD workflows: self-hosted runners with access to Docker hosts, Kubernetes clusters, or HPC systems can expose credentials, data, and compute resources to workflow code. Allowing untrusted code to reach that access poses a severe security risk. Follow site-approved security policies and isolate image builds from deployment access.
 
-The intended default path is to run the notebook in Docker. The Docker images
-provide the compiler and library stack needed to explore the full benchmark
-surface without installing those toolchains on the host.
 
-### Docker build
+## Notebook execution and development
 
-Several images are available to probe specific hardware and system setups:
+Containerized execution is the recommended approach for kernel development. The [project's images](#image-builds-and-publication) provide the notebook, Python environment, and compiler and library stack needed to explore the full benchmark surface.
 
-| target        | OS           | compilers and libraries                        |
-|---------------|--------------|------------------------------------------------|
-| ubuntu        | Ubuntu 26.04 | GNU 15, GNU 16, LLVM 22, GNU OpenMP, OpenBLAS  |
-| ubuntu-intel  | Ubuntu 26.04 | additionally Intel oneAPI 2026                 |
-| fedora        | Fedora 44    | GNU 15, GNU 16, LLVM 22, GNU OpenMP, OpenBLAS  |
-| fedora-intel  | Fedora 44    | additionally Intel oneAPI 2026                 |
+The direct commands below introduce the notebook execution and development workflows also used inside containers. Running these commands directly on the host requires Python 3.14, uv, and the native compilers and libraries needed by the selected benchmark implementations.
 
-For a specific target build the image with:
-
-```bash
-docker buildx build --target ubuntu -t optimization-bench:ubuntu .
-```
-
-### Docker run
-
-To run the container with the source code snapshot at time of the image build,
-start it with exposed system performance counters:
-
-```bash
-docker run --rm -it \
-  --cap-add PERFMON \
-  --cap-add SYS_PTRACE \
-  --security-opt seccomp=unconfined \
-  -p 2718:2718 \
-  optimization-bench:ubuntu
-```
-
-Open [`http://localhost:2718`](http://localhost:2718) to access the notebook.
-
-### Docker development modes
-
-To run the Docker image three practical modes are supported:
-
-1. **Static mode** — use the source and Python environment baked into the Docker image.
-2. **Source development mode** — use source code from the local workspace mounted to the image, but keep using the Python environment from the image.
-3. **Dependency development mode** — use source code and a mutable Python environment from the workspace.
-  
-#### Static mode
-
-Static mode uses the same run command as the default Docker path:
-
-```bash
-docker run --rm -it \
-  --cap-add PERFMON \
-  --cap-add SYS_PTRACE \
-  --security-opt seccomp=unconfined \
-  -p 2718:2718 \
-  optimization-bench:ubuntu
-```
-
-Open [`http://localhost:2718`](http://localhost:2718) to access the notebook.
-
-#### Source development mode
-
-For development purposes a dynamic source reload is enabled by running the container with your local development directory mounted:
-
-```bash
-docker run --rm -it \
-  --user "$(id -u):$(id -g)" \
-  -e HOME=/tmp \
-  --cap-add PERFMON \
-  --cap-add SYS_PTRACE \
-  --security-opt seccomp=unconfined \
-  -p 2718:2718 \
-  -v "$PWD:/work/repo" \
-  -e APP_DIR=/work/repo \
-  -e NOTEBOOK_PATH=/work/repo/optimization-bench.py \
-  optimization-bench:ubuntu
-```
-
-On source change refresh the notebook in the browser.
-
-#### Dependency development mode
-
-For active dependency development, use a host-owned bind-mounted virtual environment:
-
-```bash
-mkdir -p .venv-docker .uv-cache-docker
-
-docker run --rm -it \
-  --user "$(id -u):$(id -g)" \
-  -e HOME=/tmp \
-  --cap-add PERFMON \
-  --cap-add SYS_PTRACE \
-  --security-opt seccomp=unconfined \
-  -p 2718:2718 \
-  -v "$PWD:/work/repo" \
-  -v "$PWD/.venv-docker:/work/.venv" \
-  -v "$PWD/.uv-cache-docker:/work/.cache/uv" \
-  -e APP_DIR=/work/repo \
-  -e NOTEBOOK_PATH=/work/repo/optimization-bench.py \
-  -e UV_PROJECT_ENVIRONMENT=/work/.venv \
-  -e UV_CACHE_DIR=/work/.cache/uv \
-  optimization-bench:ubuntu
-```
-
-Inside the container dependencies can then be synchronized with:
-
-```bash
-uv sync
-```
-
-### Local Docker cleanup
-
-Local Docker images created during the build steps are removed for each specific target:
-
-```bash
-docker image rm optimization-bench:ubuntu
-```
-
-If dependency development mode was used, the local bind-mounted environment and cache directories are removed with:
-
-```bash
-rm -rf .venv-docker .uv-cache-docker
-```
-
-### Local Python run
-
-For a lighter local run, the marimo notebook can also be started directly when
-Python 3.14 and uv are available on the host:
+**Numba, C++ and Fortran kernels:** Use the notebook's interactive controls to configure and launch benchmarks. Run the following from the repository root:
 
 ```bash
 uv sync
@@ -152,191 +59,431 @@ uv run marimo run optimization-bench.py
 ```
 
 Open [`http://localhost:2718`](http://localhost:2718) to access the notebook.
+Press `Ctrl-C` in the terminal to stop the server.
 
-### Kubernetes deployment
+Each benchmark launch starts fresh worker processes. Changed kernel source is compiled on the next launch that uses it, without restarting the notebook server.
 
-#### Kubernetes development modes
+**Imported Python modules:** Changes to modules in [`src`](src/) already loaded in the notebook require a server restart or
+[module autoreloading](https://docs.marimo.io/guides/editor_features/module_autoreloading/) configured.
+Modules used only by benchmark workers are imported afresh on the next benchmark launch.
 
-Similar to the Docker development modes the Helm chart supports three practical Kubernetes modes:
 
-1. **Static mode** — use the source and Python environment baked into the Docker image.
-2. **Source development mode** — use source code mounted through a workspace PVC, but keep using the Python environment from the image.
-3. **Dependency development mode** — use source code and a mutable Python environment from the workspace PVC.
+**Python dependencies:** After changing `pyproject.toml` or `uv.lock`, stop the server, run `uv sync` in the same environment, and restart marimo.
 
-#### Static mode
+**Notebook cells:** To edit notebook cells through marimo's editor and use its reactive execution model, start the notebook with:
 
-##### From local container registry
+```bash
+uv run marimo edit optimization-bench.py
+```
 
-The project can be deployed to Kubernetes as a single marimo notebook pod. The pod exposes the marimo server, and access is provided through `kubectl port-forward`.
+## Image builds and publication
 
-First, make sure the Docker image for a specific target is available in the local container registry. For MicroK8s import it via:
+To prepare a container environment for these workflows, choose an image target with the required compilers and libraries, then build it locally with Docker or use GitHub Actions to build and publish it to GitHub Container Registry (GHCR). Both build paths use the same [Dockerfile](Dockerfile).
+
+
+### Image targets
+
+Select a target according to the compiler and library environment required:
+
+| Target | Base OS | Compilers and libraries |
+| --- | --- | --- |
+| `ubuntu` | Ubuntu 26.04 | GNU 15/16, LLVM 22, GNU OpenMP, OpenBLAS |
+| `ubuntu-intel` | Ubuntu 26.04 | Ubuntu target plus Intel oneAPI compilers and MKL |
+| `ubuntu-cuda` | Ubuntu 26.04 | CUDA 13.3.1, GNU/LLVM compiler tools, OpenBLAS |
+| `fedora` | Fedora 44 | GNU 15/16, LLVM 22, GNU OpenMP, OpenBLAS |
+| `fedora-intel` | Fedora 44 | Fedora target plus Intel oneAPI compilers and MKL |
+
+The Dockerfile defines the requested packages. Resolved versions depend on base images and package repositories. Selecting the CUDA target provides a CUDA development environment.
+
+### Local Docker build
+
+From the repository root, build a target and load the resulting image into the local Docker image store:
+
+```bash
+docker buildx build \
+  --platform linux/amd64 \
+  --target ubuntu \
+  --load \
+  --tag optimization-bench:ubuntu \
+  .
+```
+
+Replace `ubuntu` in the target and tag to build another environment. This produces a local OCI-compatible image for the [Docker](#docker-deployment) instructions.
+
+### GitHub Actions
+
+The [publication workflow](.github/workflows/publish-image.yml) builds one selected target per run and publishes two formats to GitHub Container Registry (GHCR):
+
+| Format | Example target tag | Deployment |
+| --- | --- | --- |
+| OCI | `ghcr.io/<owner>/<repo>:ubuntu` | [Docker](#docker-deployment) and [Kubernetes](#kubernetes-deployment) |
+| SIF | `oras://ghcr.io/<owner>/<repo>-sif:ubuntu` | [Slurm with Apptainer](#slurm-deployment) |
+
+Published images target `linux/amd64`. Pushes to `main` build the target configured through repository variable `DOCKER_TARGET`, defaulting to `ubuntu`. For a manual build select the branch and target. Only builds from `main` update target tags such as `:ubuntu`. For builds from other branches, use the versioned tag or digest reported by that workflow run.
+
+
+## Docker deployment
+
+### Image selection
+
+Use an OCI image from [Image builds and publication](#image-builds-and-publication).
+Select a locally built image:
+
+```bash
+OB_IMAGE=optimization-bench:ubuntu
+```
+
+Or select and download a published GHCR image:
+
+```bash
+OB_IMAGE='ghcr.io/<owner>/<repo>:ubuntu'
+docker pull "$OB_IMAGE"
+```
+
+For a private GHCR image, run `docker login ghcr.io` before pulling.
+
+### Development modes
+
+Choose how source code and Python dependencies are provided:
+
+| Mode | Source | Python environment |
+| --- | --- | --- |
+| Static | Image | Image |
+| Source development | Local checkout | Image |
+| Dependency development | Local checkout | Writable environment |
+
+The commands below request profiling capabilities;
+counter availability also depends on the host's profiling policy.
+
+**Static mode**
+
+Run the notebook with the source and dependencies contained in the image:
+
+```bash
+docker run --rm -it \
+  --cap-add PERFMON \
+  --cap-add SYS_PTRACE \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:2718:2718 \
+  "$OB_IMAGE"
+```
+
+Open [`http://localhost:2718`](http://localhost:2718) after starting the container. 
+
+Files created only inside this container are removed when it exits.
+
+**Source development mode**
+
+From the repository root, mount the checkout and use the image's Python
+environment:
+
+```bash
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  --cap-add PERFMON \
+  --cap-add SYS_PTRACE \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:2718:2718 \
+  -v "$PWD:/work/repo" \
+  --workdir /work/repo \
+  -e NUMBA_CACHE_DIR=/work/repo/.build/numba-cache \
+  -e XDG_CACHE_HOME=/tmp/cache \
+  -e XDG_STATE_HOME=/tmp/state \
+  -e XDG_CONFIG_HOME=/tmp/config \
+  "$OB_IMAGE" \
+  /opt/optimization-bench-venv/bin/python \
+  -m marimo run optimization-bench.py \
+  --host 0.0.0.0 \
+  --port 2718 \
+  --headless
+```
+
+Open [`http://localhost:2718`](http://localhost:2718) after starting the container.
+Replace `marimo run` with `marimo edit` to edit notebook cells in the browser.
+Apply source changes as described under [Notebook execution and development](#notebook-execution-and-development).
+
+**Dependency development mode**
+
+From the repository root, prepare writable directories for the Python
+environment and package cache:
+
+```bash
+mkdir -p .venv-docker .uv-cache-docker
+```
+
+Start the container, synchronize dependencies, and launch the notebook:
+
+```bash
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  --cap-add PERFMON \
+  --cap-add SYS_PTRACE \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:2718:2718 \
+  -v "$PWD:/work/repo" \
+  -v "$PWD/.venv-docker:/work/.venv" \
+  -v "$PWD/.uv-cache-docker:/work/.cache/uv" \
+  --workdir /work/repo \
+  -e UV_PROJECT_ENVIRONMENT=/work/.venv \
+  -e UV_CACHE_DIR=/work/.cache/uv \
+  -e UV_LINK_MODE=copy \
+  -e NUMBA_CACHE_DIR=/work/repo/.build/numba-cache \
+  -e XDG_CACHE_HOME=/tmp/cache \
+  -e XDG_STATE_HOME=/tmp/state \
+  -e XDG_CONFIG_HOME=/tmp/config \
+  "$OB_IMAGE" \
+  bash -c 'uv sync && exec /work/.venv/bin/python -m marimo run optimization-bench.py --host 0.0.0.0 --port 2718 --headless'
+```
+
+Open [`http://localhost:2718`](http://localhost:2718) after starting the container.
+Replace `marimo run` with `marimo edit` to edit notebook cells. After changing Python dependencies, stop the container and repeat the command to synchronize the environment and restart the notebook.
+
+Keep separate environments when switching between image targets.
+
+
+### Local cleanup
+
+The `--rm` option removes each container when it exits. Downloaded images,
+mounted source files, generated reports, and the `.venv-docker` and
+`.uv-cache-docker` directories remain on the host.
+
+
+## Kubernetes deployment
+
+Use an OCI image from [Image builds and publication](#image-builds-and-publication).
+Run the following commands from the repository root, using the kubeconfig for your cluster.
+
+### Image selection
+
+**Locally built image**
+
+For MicroK8s, import the image into its container runtime:
 
 ```bash
 docker save optimization-bench:ubuntu | microk8s ctr image import -
 ```
 
-The default deployment will use the `ubuntu` target:
+On a cluster with multiple nodes, make the image available on every node eligible
+to run the pod.
+
+Select the imported image:
 
 ```bash
-helm --kubeconfig ~/kube.conf upgrade --install optimization-bench ./charts/optimization-bench \
-  --namespace optimization-bench \
-  --create-namespace
+OB_IMAGE_REPOSITORY=optimization-bench
+OB_IMAGE_TAG=ubuntu
+OB_IMAGE_PULL_POLICY=Never
 ```
 
-To deploy from another target image or repository install the chart by:
+**Published GHCR image**
+
+Select the repository and target tag:
 
 ```bash
-helm --kubeconfig ~/kube.conf upgrade --install optimization-bench ./charts/optimization-bench \
-  --namespace optimization-bench \
-  --create-namespace \
-  --set image.repository=optimization-bench \
-  --set image.tag=ubuntu-intel
+OB_IMAGE_REPOSITORY='ghcr.io/<owner>/<repo>'
+OB_IMAGE_TAG=ubuntu
+OB_IMAGE_PULL_POLICY=Always
 ```
 
-To bind the pod port to your local machine:
-
-```bash
-kubectl --kubeconfig ~/kube.conf -n optimization-bench port-forward svc/optimization-bench-optimization-bench 2718:2718
-```
-
-To access the notebook visit [`http://localhost:2718`](http://localhost:2718).
-
-##### From GitHub registry
-
-The GitHub workflow publishes one image target per run. Pushes to `main`
-build the configured target, defaulting to `ubuntu`. Manual workflow runs can
-select a target from the workflow input; repository variable `DOCKER_TARGET` can
-also set the default target for push builds. The published tag matches the
-Dockerfile target, for example `ghcr.io/<owner>/<repo>:ubuntu`.
-
-To use a private image for Kubernetes deployment create the namespace first (if not already existing):
+For a private image, create the namespace once if it does not already exist:
 
 ```bash
 kubectl --kubeconfig ~/kube.conf create namespace optimization-bench
 ```
 
-Create the GitHub registry access secret:
+Create the registry pull secret:
 
 ```bash
-kubectl --kubeconfig ~/kube.conf -n optimization-bench create secret docker-registry ghcr-optimization-bench \
+kubectl --kubeconfig ~/kube.conf \
+  --namespace optimization-bench \
+  create secret docker-registry ghcr-optimization-bench \
   --docker-server=ghcr.io \
-  --docker-username=<github-username> \
-  --docker-password=<github-token-with-read-packages> \
-  --docker-email=<your-email>
+  --docker-username='<github-username>' \
+  --docker-password='<github-token-with-read-packages>'
 ```
 
-And deploy with:
+When using this secret, add the following flag to the installation command below:
 
-```bash
-helm --kubeconfig ~/kube.conf upgrade --install optimization-bench ./charts/optimization-bench \
-  --namespace optimization-bench \
-  --set image.repository=ghcr.io/<owner>/optimization-bench \
-  --set image.tag=ubuntu \
-  --set image.pullPolicy=Always \
-  --set imagePullSecrets[0].name=ghcr-optimization-bench
+```text
+--set 'imagePullSecrets[0].name=ghcr-optimization-bench'
 ```
 
-Finally, start port forwarding:
+### Initial deployment
+
+Install the Helm chart with the selected image:
 
 ```bash
-kubectl --kubeconfig ~/kube.conf -n optimization-bench port-forward svc/optimization-bench-optimization-bench 2718:2718
-```
-
-##### Profiling enablement
-
-For a gradual rollout, the default deployment on Kubernetes disables the profiling features. To include profiling capabilities install with:
-
-```bash
-helm --kubeconfig ~/kube.conf upgrade --install optimization-bench ./charts/optimization-bench \
+helm --kubeconfig ~/kube.conf upgrade --install optimization-bench \
+  ./charts/optimization-bench \
   --namespace optimization-bench \
   --create-namespace \
-  --set profiling.enabled=true
+  --reuse-values \
+  --set image.repository=$OB_IMAGE_REPOSITORY \
+  --set image.tag=$OB_IMAGE_TAG \
+  --set image.pullPolicy=$OB_IMAGE_PULL_POLICY
 ```
 
-However, on some Kubernetes clusters this may be rejected by pod security policy/admission.
+A new release starts in static mode. For workspace development, configure one of the modes below before connecting to the notebook.
 
+### Development modes
 
-#### Source development mode
+| Mode | Source | Python environment |
+| --- | --- | --- |
+| Static | Image | Image |
+| Source development | Workspace PVC | Image |
+| Dependency development | Workspace PVC | Workspace PVC |
 
-To include source file changes in the notebook of a running pod, deploy the chart with a workspace PVC:
+Workspace modes require a writable PVC and a suitable StorageClass. Set
+`workspace.storageClassName` and `workspace.size` when the defaults do not fit
+your cluster.
+
+The chart starts marimo in run mode. Edit source and notebook files locally,
+then copy them into the workspace. Stop active benchmarks before copying files or changing deployment settings.
+
+**Static mode**
+
+Use the source and Python environment contained in the image. A new release
+already uses this mode; no additional settings are required.
+
+Files written only to the container filesystem are lost when the pod is replaced.
+
+**Source development mode**
+
+Enable the workspace while retaining the image's Python environment:
 
 ```bash
-helm --kubeconfig ~/kube.conf upgrade --install optimization-bench ./charts/optimization-bench \
+helm --kubeconfig ~/kube.conf upgrade optimization-bench ./charts/optimization-bench \
   --namespace optimization-bench \
-  --create-namespace \
+  --reuse-values \
   --set workspace.enabled=true \
   --set app.dir=/work/repo \
   --set app.notebookPath=/work/repo/optimization-bench.py \
   --set 'extraEnv[0].name=UV_PROJECT_ENVIRONMENT' \
-  --set 'extraEnv[0].value=/app/.venv'
-```  
-
-The workspace PVC is not a live mount of the local development directory. Copy or sync the repository into the pod workspace after deployment:
-
-```bash
-kubectl --kubeconfig ~/kube.conf -n optimization-bench get pods
-
-kubectl --kubeconfig ~/kube.conf -n optimization-bench cp . POD_NAME:/work/repo
-
-kubectl --kubeconfig ~/kube.conf -n optimization-bench rollout restart deployment/optimization-bench-optimization-bench
+  --set 'extraEnv[0].value=/opt/optimization-bench-venv' \
+  --set 'extraEnv[1].name=UV_NO_SYNC' \
+  --set-string 'extraEnv[1].value=1'
 ```
 
-Repeat the `kubectl cp` command after local source changes.
+On first use, the container waits for the notebook files to be copied into the workspace.
 
-Refresh the notebook in the browser to apply the changes.
-
-#### Dependency development mode
-
-To test dependency changes without rebuilding the image, install the chart with a workspace PVC and a mutable virtual environment:
+Find the running pod and assign its name:
 
 ```bash
-helm --kubeconfig ~/kube.conf upgrade --install optimization-bench ./charts/optimization-bench \
+kubectl --kubeconfig ~/kube.conf \
   --namespace optimization-bench \
-  --create-namespace \
+  get pods
+
+OB_POD='<running-pod-name>'
+```
+
+From the local repository root, copy the application files:
+
+```bash
+tar \
+  --exclude='__pycache__' \
+  --exclude='scripts/asm_output' \
+  -cf - \
+  pyproject.toml uv.lock README.md optimization-bench.py src scripts \
+  | kubectl --kubeconfig ~/kube.conf \
+      --namespace optimization-bench \
+      exec -i "$OB_POD" -- tar -xf - -C /work/repo
+```
+
+Restart the deployment to load the copied notebook and modules:
+
+```bash
+kubectl --kubeconfig ~/kube.conf \
+  --namespace optimization-bench \
+  rollout restart deployment/optimization-bench-optimization-bench
+```
+
+The PVC is separate from the local checkout. Repeat the copy and restart steps after local changes, obtaining the current pod name before copying.
+
+**Dependency development mode**
+
+Populate the workspace using the source-development instructions, then select a writable Python environment and package cache:
+
+```bash
+helm --kubeconfig ~/kube.conf upgrade optimization-bench ./charts/optimization-bench \
+  --namespace optimization-bench \
+  --reuse-values \
   --set workspace.enabled=true \
   --set app.dir=/work/repo \
   --set app.notebookPath=/work/repo/optimization-bench.py \
   --set 'extraEnv[0].name=UV_PROJECT_ENVIRONMENT' \
   --set 'extraEnv[0].value=/work/.venv' \
   --set 'extraEnv[1].name=UV_CACHE_DIR' \
-  --set 'extraEnv[1].value=/work/.cache/uv'
+  --set 'extraEnv[1].value=/work/.cache/uv' \
+  --set 'extraEnv[2].name=UV_LINK_MODE' \
+  --set 'extraEnv[2].value=copy'
 ```
 
-Copy or sync the repository into the pod workspace:
+On startup, the chart synchronizes dependencies before launching marimo.
+
+After dependency changes, copy the updated application files into the current pod and restart the deployment. The new pod synchronizes the environment before starting the notebook.
+
+### Notebook access
+
+Wait for the deployment, then forward its service port:
 
 ```bash
-kubectl --kubeconfig ~/kube.conf -n optimization-bench get pods
+kubectl --kubeconfig ~/kube.conf \
+  --namespace optimization-bench \
+  rollout status deployment/optimization-bench-optimization-bench \
+  --timeout=10m
 
-kubectl --kubeconfig ~/kube.conf -n optimization-bench cp . POD_NAME:/work/repo
+kubectl --kubeconfig ~/kube.conf \
+  --namespace optimization-bench \
+  port-forward svc/optimization-bench-optimization-bench 2718:2718
 ```
 
-Open a shell inside the pod:
+Open [`http://localhost:2718`](http://localhost:2718). Keep the forwarding terminal open and run subsequent commands in another terminal. Reconnect port forwarding after a pod restart.
+
+### Profiling
+
+The default chart does not request additional profiling capabilities. Enable them with:
 
 ```bash
-kubectl --kubeconfig ~/kube.conf -n optimization-bench exec -it POD_NAME -- bash
+helm --kubeconfig ~/kube.conf upgrade optimization-bench \
+  ./charts/optimization-bench \
+  --namespace optimization-bench \
+  --reuse-values \
+  --set profiling.enabled=true
 ```
 
-And synchronize dependencies:
+The cluster must permit the requested capabilities and seccomp configuration. Performance-counter availability also depends on the worker node's kernel policy and hardware.
+
+
+### Stop the deployment
+
+After finishing benchmarks and retaining any files stored outside the workspace PVC, stop the notebook while preserving the workspace:
 
 ```bash
-uv sync
+kubectl --kubeconfig ~/kube.conf \
+  --namespace optimization-bench \
+  scale deployment/optimization-bench-optimization-bench --replicas=0
 ```
 
-Finally, refresh the notebook in the browser.
+Resume it with:
 
-### Kubernetes cleanup
+```bash
+kubectl --kubeconfig ~/kube.conf \
+  --namespace optimization-bench \
+  scale deployment/optimization-bench-optimization-bench --replicas=1
+```
+
+Closing port forwarding only disconnects the browser; it does not stop the pod.
+
+
+
+### Cleanup
+
+The workspace PVC belongs to the Helm release. Uninstalling the release also removes that PVC and can delete its stored data. Export and verify required workspace data before removing the release.
 
 Helm releases are uninstalled with:
 
 ```bash
 helm --kubeconfig ~/kube.conf uninstall optimization-bench \
   --namespace optimization-bench
-```
-
-Workspace PVCs are deleted by:
-
-```bash
-kubectl --kubeconfig ~/kube.conf -n optimization-bench delete pvc optimization-bench-optimization-bench-workspace
 ```
 
 To delete the GHCR pull secret:
@@ -363,8 +510,273 @@ To confirm that all local images are gone:
 microk8s ctr images ls | grep optimization-bench
 ```
 
+## Slurm deployment
+
+Run the notebook with Apptainer on a Slurm compute node. After selecting the
+image, follow [Interactive session](#interactive-session) and choose a development mode, or use [Batch submission and automation](#batch-submission-and-automation).
+Both paths use [SSH tunneling](#notebook-access-1) to connect from your local machine.
+If SSH access to the allocated compute node is prohibited, use the site's
+notebook proxy or documented forwarding procedure.
+
+Load the site's Apptainer module where required. Replace account, partition,
+repository, and SSH placeholders with site-specific values. Profiling requires site-approved performance-counter access.
+
+
+### Image selection
+
+Use the SIF published through [GitHub Actions](#github-actions). On the login node, select the image and a workspace visible from both login and compute nodes:
+
+```bash
+export OB_WORKSPACE="$HOME/optimization-bench-work"
+export OB_IMAGE_TAG=ubuntu
+export OB_IMAGE_REF="oras://ghcr.io/<owner>/<repo>-sif:$OB_IMAGE_TAG"
+export OB_SIF="$OB_WORKSPACE/images/$OB_IMAGE_TAG.sif"
+export OB_PORT=2718
+
+mkdir -p "$OB_WORKSPACE/images" "$OB_WORKSPACE/sessions"
+```
+
+For a private image, authenticate before downloading:
+
+```bash
+apptainer registry login \
+  --username '<github-username>' \
+  docker://ghcr.io
+```
+
+Download the image once and reuse it for subsequent sessions:
+
+```bash
+apptainer pull --disable-cache "$OB_SIF" "$OB_IMAGE_REF"
+```
+
+The staged SIF is reused unchanged, even if its published tag is updated. To use a newer image, download it under a new filename and set `OB_SIF` to that file before starting another session.
+
+### Interactive session
+
+Request an allocation from the login node:
+
+```bash
+salloc \
+  --account='<account>' \
+  --partition='<partition>' \
+  --nodes=1 \
+  --ntasks=1 \
+  --cpus-per-task=4 \
+  --mem=8G \
+  --time=01:00:00
+```
+
+Start a shell on the allocated compute node:
+
+```bash
+srun --cpu-bind=cores --pty bash -l
+```
+
+Inside that shell, prepare the session's output directories:
+
+```bash
+OB_SESSION_DIR="$(mktemp -d "$OB_WORKSPACE/sessions/interactive.XXXXXX")"
+mkdir -p "$OB_SESSION_DIR/build" "$OB_SESSION_DIR/asm_output"
+
+printf 'Job: %s\nNode: %s\nPort: %s\n' \
+  "$SLURM_JOB_ID" "$(hostname -f)" "$OB_PORT"
+```
+
+
+### Development modes
+
+Run these commands in the interactive compute-node shell.
+
+| Mode | Source | Python environment |
+| --- | --- | --- |
+| Static | Image | Image |
+| Source development | Workspace checkout | Image |
+| Dependency development | Workspace checkout | Writable environment |
+
+The bindings below provide writable storage for builds, benchmark files, and assembly reports.
+
+**Static mode**
+
+Run the source and Python environment contained in the image:
+
+```bash
+apptainer exec \
+  --cleanenv \
+  --bind "$OB_SESSION_DIR/build:/app/.build" \
+  --bind "$OB_SESSION_DIR/asm_output:/app/scripts/asm_output" \
+  --pwd /app \
+  --env NUMBA_CACHE_DIR=/app/.build/numba-cache \
+  "$OB_SIF" \
+  /opt/optimization-bench-venv/bin/python \
+  -m marimo run optimization-bench.py \
+  --host 127.0.0.1 --port "$OB_PORT" --headless --token
+```
+
+Follow the instructions below to connect to the notebook via [SSH tunneling](#notebook-access-1).
+
+
+**Source development mode**
+
+Clone the repository once:
+
+```bash
+git clone \
+  'https://github.com/<owner>/<repo>.git' \
+  "$OB_WORKSPACE/repo"
+```
+
+Run the checkout with the image's Python environment:
+
+```bash
+apptainer exec \
+  --cleanenv \
+  --bind "$OB_WORKSPACE/repo:/work/repo" \
+  --bind "$OB_SESSION_DIR/build:/work/repo/.build" \
+  --bind "$OB_SESSION_DIR/asm_output:/work/repo/scripts/asm_output" \
+  --pwd /work/repo \
+  --env NUMBA_CACHE_DIR=/work/repo/.build/numba-cache \
+  "$OB_SIF" \
+  /opt/optimization-bench-venv/bin/python \
+  -m marimo run optimization-bench.py \
+  --host 127.0.0.1 --port "$OB_PORT" --headless --token
+```
+
+Follow the instructions below to connect to the notebook via [SSH tunneling](#notebook-access-1).
+
+
+**Dependency development mode**
+
+Clone the repository as shown under source development mode, then prepare a writable environment and package cache:
+
+```bash
+OB_ENV_DIR="$OB_WORKSPACE/environments/$OB_IMAGE_TAG"
+mkdir -p "$OB_ENV_DIR" "$OB_WORKSPACE/uv-cache"
+```
+
+Synchronize dependencies and start the notebook:
+
+```bash
+apptainer exec \
+  --cleanenv \
+  --bind "$OB_WORKSPACE/repo:/work/repo" \
+  --bind "$OB_SESSION_DIR/build:/work/repo/.build" \
+  --bind "$OB_SESSION_DIR/asm_output:/work/repo/scripts/asm_output" \
+  --bind "$OB_ENV_DIR:/work/.venv" \
+  --bind "$OB_WORKSPACE/uv-cache:/work/.cache/uv" \
+  --pwd /work/repo \
+  --env UV_PROJECT_ENVIRONMENT=/work/.venv \
+  --env UV_CACHE_DIR=/work/.cache/uv \
+  --env UV_LINK_MODE=copy \
+  --env NUMBA_CACHE_DIR=/work/repo/.build/numba-cache \
+  --env "MARIMO_PORT=$OB_PORT" \
+  "$OB_SIF" \
+  bash -c 'uv sync && exec /work/.venv/bin/python -m marimo run optimization-bench.py --host 127.0.0.1 --port "$MARIMO_PORT" --headless --token'
+```
+
+Follow the instructions below to connect to the notebook via [SSH tunneling](#notebook-access-1).
+
+
+### Batch submission and automation
+
+This sample batch job uses the source and Python environment contained in the SIF. Save the following as `optimization-bench.sbatch` in your submission directory:
+
+```bash
+#!/usr/bin/env bash
+#SBATCH --job-name=optimization-bench
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=8G
+#SBATCH --time=01:00:00
+#SBATCH --output=optimization-bench-%j.log
+
+set -euo pipefail
+umask 077
+
+# Load the site's Apptainer module here if required.
+
+: "${OB_WORKSPACE:?Set OB_WORKSPACE}"
+: "${OB_SIF:?Set OB_SIF}"
+: "${OB_IMAGE_REF:?Set OB_IMAGE_REF}"
+
+OB_PORT="${OB_PORT:-2718}"
+OB_SESSION_DIR="$OB_WORKSPACE/sessions/$SLURM_JOB_ID"
+
+mkdir -p "$OB_WORKSPACE/sessions"
+mkdir "$OB_SESSION_DIR"
+mkdir "$OB_SESSION_DIR/build" "$OB_SESSION_DIR/asm_output"
+
+OB_JOB_SIF="$OB_SIF"
+if [[ ! -f "$OB_JOB_SIF" ]]; then
+  OB_JOB_SIF="$OB_SESSION_DIR/image.sif"
+  apptainer pull --disable-cache "$OB_JOB_SIF" "$OB_IMAGE_REF"
+fi
+
+printf 'Node: %s\nRequested port: %s\nNotebook log: %s\n' \
+  "$(hostname -f)" "$OB_PORT" "$OB_SESSION_DIR/marimo.log"
+
+exec srun --cpu-bind=cores \
+  apptainer exec \
+    --cleanenv \
+    --bind "$OB_SESSION_DIR/build:/app/.build" \
+    --bind "$OB_SESSION_DIR/asm_output:/app/scripts/asm_output" \
+    --pwd /app \
+    --env NUMBA_CACHE_DIR=/app/.build/numba-cache \
+    "$OB_JOB_SIF" \
+    /opt/optimization-bench-venv/bin/python \
+    -m marimo run /app/optimization-bench.py \
+    --host 127.0.0.1 --port "$OB_PORT" --headless --token \
+    > "$OB_SESSION_DIR/marimo.log" 2>&1
+```
+
+With the image variables set as above, submit the job:
+
+```bash
+OB_SUBMISSION="$(
+  sbatch --parsable \
+    --account='<account>' \
+    --partition='<partition>' \
+    --export=ALL \
+    optimization-bench.sbatch
+)"
+
+OB_JOB_ID="${OB_SUBMISSION%%;*}"
+```
+
+Check its state and connection details:
+
+```bash
+squeue --jobs="$OB_JOB_ID"
+cat "optimization-bench-$OB_JOB_ID.log"
+```
+
+Once the job is running, follow the private notebook log until marimo reports its address and authentication token:
+
+```bash
+tail -F "$OB_WORKSPACE/sessions/$OB_JOB_ID/marimo.log"
+```
+
+### Notebook access
+
+After marimo reports its address and authentication token, open a separate
+terminal on your local machine and establish the tunnel:
+
+```bash
+ssh -N \
+  -o ExitOnForwardFailure=yes \
+  -J '<user>@<login-node>' \
+  -L '127.0.0.1:2718:127.0.0.1:<remote-port>' \
+  '<user>@<compute-node>'
+```
+
+Use the compute-node hostname and actual notebook port from the interactive
+session or batch log. Keep the tunnel open and visit
+[`http://127.0.0.1:2718`](http://127.0.0.1:2718), using the token reported by marimo.
+
+
 ## License
 
-The source code in this repository is licensed under the MIT License. See [`LICENSE.md`](LICENSE.md).
+The source code in this repository is licensed under the MIT License.
 
 Docker images built from this repository include third-party dependencies governed by their respective licenses.
