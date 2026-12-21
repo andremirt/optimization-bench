@@ -248,7 +248,7 @@ jobs:
 
           printf '%s' "$OB_REGISTRY_TOKEN" \
             | apptainer registry login \
-                --authfile "$APPTAINER_AUTHFILE" \
+                --authfile "$APPTAINER_AUTH_FILE" \
                 --username "$OB_REGISTRY_USER" \
                 --password-stdin \
                 docker://ghcr.io
@@ -352,7 +352,7 @@ jobs:
 
           OB_SIF_DIGEST="$(
             oras resolve \
-              --registry-config "$APPTAINER_AUTHFILE" \
+              --registry-config "$APPTAINER_AUTH_FILE" \
               "$OB_SIF_IMAGE:$OB_SIF_TAG"
           )"
 
@@ -390,7 +390,7 @@ jobs:
           set -euo pipefail
 
           oras tag \
-            --registry-config "$APPTAINER_AUTHFILE" \
+            --registry-config "$APPTAINER_AUTH_FILE" \
             "$OB_SIF_IMAGE@$OB_SIF_DIGEST" \
             "$OB_TARGET"
 
@@ -474,5 +474,5 @@ jobs:
         if: ${{ always() && steps.login.outcome == 'success' }}
         run: |
           apptainer registry logout \
-            --authfile "$APPTAINER_AUTHFILE" \
+            --authfile "$APPTAINER_AUTH_FILE" \
             docker://ghcr.io
