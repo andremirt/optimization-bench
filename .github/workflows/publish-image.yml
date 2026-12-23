@@ -29,9 +29,20 @@ defaults:
   run:
     shell: bash
 
+env:
+  OB_BUILDX_VERSION: "0.39.1"
+  OB_BUILDX_SHA256: "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4"
+  OB_BUILDKIT_VERSION: "0.35.2"
+  OB_BUILDKIT_IMAGE: "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+  APPTAINER_VERSION: "1.6.1"
+  OB_APPTAINER_SHA256: "e1354c1906e464874c569f1403d9cca52d9e829abd10238344910a4b493e3586"
+  ORAS_VERSION: "1.5.0"
+  OB_ORAS_SHA256: "a3f9600ede822fa0eacc1160cb27243c1253f62cf2ddada7bebe203c551e6bb6"
+  DOCKER_BUILD_RECORD_RETENTION_DAYS: "30"
+
 jobs:
   publish-oci:
-    name: Build and publish OCI image
+    name: Build and publish versioned OCI image
     runs-on: ubuntu-24.04
     timeout-minutes: 120
 
@@ -42,12 +53,16 @@ jobs:
     outputs:
       image: ${{ steps.meta.outputs.image }}
       target: ${{ steps.meta.outputs.target }}
+      profile: ${{ steps.meta.outputs.profile }}
       tag: ${{ steps.meta.outputs.tag }}
       digest: ${{ steps.build.outputs.digest }}
+      buildx_version: ${{ steps.buildx-tool.outputs.version }}
+      buildkit_version: ${{ steps.buildkit-check.outputs.version }}
+      runner_image: ${{ steps.meta.outputs.runner_image }}
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -62,7 +77,9 @@ jobs:
           OB_TARGET="${OB_TARGET_INPUT:-${OB_TARGET_VARIABLE:-ubuntu}}"
 
           case "$OB_TARGET" in
-            ubuntu|ubuntu-intel|ubuntu-cuda|fedora|fedora-intel) ;;
+            ubuntu|fedora) OB_PROFILE=base ;;
+            ubuntu-intel|fedora-intel) OB_PROFILE=intel ;;
+            ubuntu-cuda) OB_PROFILE=cuda ;;
             *)
               echo "Unsupported Dockerfile target: $OB_TARGET" >&2
               exit 1
@@ -71,41 +88,101 @@ jobs:
 
           OB_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           OB_TAG="${OB_TARGET}-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          OB_RUNNER_IMAGE="${ImageOS:-unknown}/${ImageVersion:-unknown}"
+
+          install -d -m 0700 "$RUNNER_TEMP/ob-build-docker"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/ob-build-docker" >> "$GITHUB_ENV"
 
           {
             echo "image=$OB_IMAGE"
             echo "target=$OB_TARGET"
+            echo "profile=$OB_PROFILE"
             echo "tag=$OB_TAG"
-            echo "tags<<IMAGE_TAGS"
-            echo "$OB_IMAGE:$OB_TAG"
-
-            if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
-              echo "$OB_IMAGE:$OB_TARGET"
-            fi
-
-            echo "IMAGE_TAGS"
+            echo "runner_image=$OB_RUNNER_IMAGE"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Install checksum-pinned Buildx plugin
+        id: buildx-tool
+        run: |
+          set -euo pipefail
+
+          OB_ASSET="$RUNNER_TEMP/docker-buildx"
+
+          curl --fail --location --retry 3 \
+            --output "$OB_ASSET" \
+            "https://github.com/docker/buildx/releases/download/v${OB_BUILDX_VERSION}/buildx-v${OB_BUILDX_VERSION}.linux-amd64"
+
+          printf '%s  %s\n' "$OB_BUILDX_SHA256" "$OB_ASSET" \
+            | sha256sum --check
+
+          install -d -m 0700 "$DOCKER_CONFIG/cli-plugins"
+          install -m 0755 "$OB_ASSET" \
+            "$DOCKER_CONFIG/cli-plugins/docker-buildx"
+
+          OB_PLUGIN="$(
+            docker info --format '{{json .ClientInfo.Plugins}}' \
+              | jq -er '
+                  [.[] | select(.Name == "buildx")]
+                  | if length == 1 then .[0].Path
+                    else error("Expected exactly one active Buildx plugin")
+                    end
+                '
+          )"
+
+          printf '%s  %s\n' "$OB_BUILDX_SHA256" "$OB_PLUGIN" \
+            | sha256sum --check
+
+          OB_VERSION="$(docker buildx version | awk '{ print $2 }')"
+          test "$OB_VERSION" = "v$OB_BUILDX_VERSION"
+          docker buildx version
+          echo "version=${OB_VERSION#v}" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        id: builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: docker-container
+          driver-opts: |
+            image=${{ env.OB_BUILDKIT_IMAGE }}
+
+      - name: Verify BuildKit version
+        id: buildkit-check
+        env:
+          OB_BUILDER_NODES: ${{ steps.builder.outputs.nodes }}
+        run: |
+          set -euo pipefail
+
+          jq -e --arg version "v$OB_BUILDKIT_VERSION" \
+            'length > 0 and all(.[]; .buildkit == $version)' \
+            <<< "$OB_BUILDER_NODES"
+
+          OB_VERSION="$(docker buildx version | awk '{ print $2 }')"
+          test "$OB_VERSION" = "v$OB_BUILDX_VERSION"
+
+          printf '%s  %s\n' \
+            "$OB_BUILDX_SHA256" \
+            "$DOCKER_CONFIG/cli-plugins/docker-buildx" \
+            | sha256sum --check
+
+          echo "version=$OB_BUILDKIT_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and publish OCI image
+      - name: Build and publish versioned OCI image
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
           target: ${{ steps.meta.outputs.target }}
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -124,31 +201,166 @@ jobs:
           fi
 
           {
-            echo "### OCI image published"
+            echo "### Versioned OCI candidate published"
             echo
             echo "- Versioned tag: \`$OB_IMAGE:$OB_TAG\`"
             echo "- Digest reference: \`$OB_IMAGE@$OB_DIGEST\`"
             echo
-            echo "SIF conversion and publication run in the dependent job."
+            echo "Artifact verification and SIF publication follow."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-oci:
+    name: Verify published OCI stack
+    needs: publish-oci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    permissions:
+      packages: read
+
+    outputs:
+      stack_outcome: ${{ steps.stack.outcome }}
+      runner_image: ${{ steps.prepare.outputs.runner_image }}
+      attempt: ${{ steps.prepare.outputs.attempt }}
+
+    env:
+      OB_OCI_IMAGE: ${{ needs.publish-oci.outputs.image }}
+      OB_OCI_DIGEST: ${{ needs.publish-oci.outputs.digest }}
+      OB_TARGET: ${{ needs.publish-oci.outputs.target }}
+      OB_PROFILE: ${{ needs.publish-oci.outputs.profile }}
+
+    steps:
+      - name: Prepare OCI verification
+        id: prepare
+        run: |
+          set -euo pipefail
+          umask 077
+
+          install -d -m 0700 \
+            "$RUNNER_TEMP/oci-verification" \
+            "$RUNNER_TEMP/ob-verify-docker"
+
+          {
+            echo "OB_VERIFY_DIR=$RUNNER_TEMP/oci-verification"
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/ob-verify-docker"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "runner_image=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+            echo "attempt=$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR for reading
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the published OCI digest
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+
+          df -h "$RUNNER_TEMP"
+          docker pull --platform linux/amd64 \
+            "$OB_OCI_IMAGE@$OB_OCI_DIGEST"
+
+      - name: Verify the image-resident stack
+        id: stack
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --pull=never \
+            --platform linux/amd64 \
+            --user 65534:65534 \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 \
+            --env XDG_CACHE_HOME=/tmp/cache \
+            --env XDG_CONFIG_HOME=/tmp/config \
+            --env XDG_STATE_HOME=/tmp/state \
+            --workdir /app \
+            --entrypoint /opt/optimization-bench-venv/bin/python \
+            "$OB_OCI_IMAGE@$OB_OCI_DIGEST" \
+            -B /app/scripts/check_stack.py \
+            --profile "$OB_PROFILE" \
+            --smoke \
+            2>&1 | tee "$OB_VERIFY_DIR/stack-oci.log"
+
+          df -h "$RUNNER_TEMP"
+
+      - name: Record OCI verification
+        if: ${{ always() }}
+        env:
+          OB_STACK_OUTCOME: ${{ steps.stack.outcome || 'not-run' }}
+          OB_VERIFY_RUNNER_IMAGE: ${{ steps.prepare.outputs.runner_image }}
+          OB_BUILD_RUNNER_IMAGE: ${{ needs.publish-oci.outputs.runner_image }}
+          OB_BUILDX_ACTUAL: ${{ needs.publish-oci.outputs.buildx_version }}
+          OB_BUILDKIT_ACTUAL: ${{ needs.publish-oci.outputs.buildkit_version }}
+        run: |
+          set -euo pipefail
+
+          OB_RECORD_DIR="$RUNNER_TEMP/oci-verification"
+          mkdir -p "$OB_RECORD_DIR"
+
+          jq -n '{
+            source_revision: env.GITHUB_SHA,
+            target: env.OB_TARGET,
+            stack_profile: env.OB_PROFILE,
+            platform: "linux/amd64",
+            oci_reference: (env.OB_OCI_IMAGE + "@" + env.OB_OCI_DIGEST),
+            verification_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber),
+            stack_guard_outcome: env.OB_STACK_OUTCOME,
+            runner_images: {
+              build: env.OB_BUILD_RUNNER_IMAGE,
+              verification: env.OB_VERIFY_RUNNER_IMAGE
+            },
+            tool_versions: {
+              buildx: env.OB_BUILDX_ACTUAL,
+              buildkit: env.OB_BUILDKIT_ACTUAL,
+              buildkit_image: env.OB_BUILDKIT_IMAGE
+            }
+          }' > "$OB_RECORD_DIR/verification.json"
+
+          {
+            echo "### OCI verification record"
+            echo
+            echo '```json'
+            cat "$OB_RECORD_DIR/verification.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain OCI verification diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 30
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/oci-verification/verification.json
+            ${{ runner.temp }}/oci-verification/stack-oci.log
 
   publish-sif:
     name: Convert, verify, and publish SIF
-    needs: publish-oci
+    needs:
+      - publish-oci
+      - verify-oci
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     permissions:
-      contents: read
       packages: write
 
     env:
-      APPTAINER_VERSION: "1.6.1"
-      ORAS_VERSION: "1.3.6"
       OB_OCI_IMAGE: ${{ needs.publish-oci.outputs.image }}
       OB_OCI_DIGEST: ${{ needs.publish-oci.outputs.digest }}
       OB_OCI_TAG: ${{ needs.publish-oci.outputs.tag }}
       OB_TARGET: ${{ needs.publish-oci.outputs.target }}
+      OB_PROFILE: ${{ needs.publish-oci.outputs.profile }}
 
     steps:
       - name: Prepare publication directories
@@ -161,6 +373,7 @@ jobs:
           mkdir -p \
             "$OB_PUBLICATION_DIR/tools" \
             "$OB_PUBLICATION_DIR/tmp" \
+            "$OB_PUBLICATION_DIR/runtime-tmp" \
             "$OB_PUBLICATION_DIR/build" \
             "$OB_PUBLICATION_DIR/asm_output"
 
@@ -168,13 +381,13 @@ jobs:
             echo "OB_PUBLICATION_DIR=$OB_PUBLICATION_DIR"
             echo "OB_SIF_IMAGE=${OB_OCI_IMAGE}-sif"
             echo "OB_SIF_TAG=${OB_TARGET}-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "OB_RUNNER_IMAGE=${ImageOS:-unknown}/${ImageVersion:-unknown}"
             echo "APPTAINER_TMPDIR=$OB_PUBLICATION_DIR/tmp"
             echo "APPTAINER_AUTH_FILE=$OB_PUBLICATION_DIR/registry-auth.json"
           } >> "$GITHUB_ENV"
 
-      - name: Install fixed publication tools
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Install checksum-pinned publication tools
+        id: tools
         run: |
           set -euo pipefail
 
@@ -182,31 +395,14 @@ jobs:
             local repository="$1"
             local version="$2"
             local asset="$3"
-            local metadata="$OB_PUBLICATION_DIR/tools/release.json"
+            local expected_sha256="$4"
             local destination="$OB_PUBLICATION_DIR/tools/$asset"
-            local expected_digest
-
-            gh api \
-              "repos/$repository/releases/tags/v$version" \
-              > "$metadata"
-
-            expected_digest="$(
-              jq -er --arg asset "$asset" \
-                '.assets[] | select(.name == $asset) | .digest' \
-                "$metadata"
-            )"
-
-            if [[ ! "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Missing SHA-256 release digest for $asset" >&2
-              exit 1
-            fi
 
             curl --fail --location --retry 3 \
               --output "$destination" \
               "https://github.com/$repository/releases/download/v$version/$asset"
 
-            printf '%s  %s\n' \
-              "${expected_digest#sha256:}" "$destination" \
+            printf '%s  %s\n' "$expected_sha256" "$destination" \
               | sha256sum --check
           }
 
@@ -216,26 +412,40 @@ jobs:
           download_release_asset \
             apptainer/apptainer \
             "$APPTAINER_VERSION" \
-            "$OB_APPTAINER_PACKAGE"
+            "$OB_APPTAINER_PACKAGE" \
+            "$OB_APPTAINER_SHA256"
 
           download_release_asset \
             oras-project/oras \
             "$ORAS_VERSION" \
-            "$OB_ORAS_ARCHIVE"
+            "$OB_ORAS_ARCHIVE" \
+            "$OB_ORAS_SHA256"
 
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             "$OB_PUBLICATION_DIR/tools/$OB_APPTAINER_PACKAGE"
 
           tar -xzf "$OB_PUBLICATION_DIR/tools/$OB_ORAS_ARCHIVE" \
+            --no-same-owner \
             -C "$OB_PUBLICATION_DIR/tools" oras
 
           sudo install -m 0755 \
             "$OB_PUBLICATION_DIR/tools/oras" \
             /usr/local/bin/oras
 
+          OB_APPTAINER_ACTUAL="$(apptainer version)"
+          OB_ORAS_ACTUAL="$(oras version | awk '$1 == "Version:" { print $2 }')"
+
+          test "$OB_APPTAINER_ACTUAL" = "$APPTAINER_VERSION"
+          test "$OB_ORAS_ACTUAL" = "$ORAS_VERSION"
+
           apptainer version
           oras version
+
+          {
+            echo "apptainer_version=$OB_APPTAINER_ACTUAL"
+            echo "oras_version=$OB_ORAS_ACTUAL"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Authenticate Apptainer to GHCR
         id: login
@@ -253,8 +463,9 @@ jobs:
                 --password-stdin \
                 docker://ghcr.io
 
-      - name: Convert the published OCI digest to SIF
+      - name: Convert the verified OCI digest to SIF
         id: convert
+        timeout-minutes: 45
         run: |
           set -euo pipefail
 
@@ -279,24 +490,46 @@ jobs:
 
           df -h "$RUNNER_TEMP"
 
+      - name: Verify the SIF-resident stack
+        id: stack
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+
+          apptainer exec \
+            --cleanenv \
+            --containall \
+            --no-mount hostfs,cwd \
+            --bind "$OB_PUBLICATION_DIR/runtime-tmp:/tmp" \
+            --pwd /app \
+            "$OB_PUBLICATION_DIR/image.sif" \
+            /opt/optimization-bench-venv/bin/python \
+            -B /app/scripts/check_stack.py \
+            --profile "$OB_PROFILE" \
+            --smoke \
+            2>&1 | tee "$OB_PUBLICATION_DIR/stack-sif.log"
+
       - name: Check notebook HTTP startup from the SIF
+        id: startup
         timeout-minutes: 5
         run: |
           set -euo pipefail
 
-          # Isolate the workload from the runner's HOME and registry credentials.
           setsid apptainer exec \
+            --cleanenv \
             --containall \
-            --no-mount hostfs \
+            --no-mount hostfs,cwd \
+            --bind "$OB_PUBLICATION_DIR/runtime-tmp:/tmp" \
             --bind "$OB_PUBLICATION_DIR/build:/app/.build" \
             --bind "$OB_PUBLICATION_DIR/asm_output:/app/scripts/asm_output" \
             --pwd /app \
             --env NUMBA_CACHE_DIR=/app/.build/numba-cache \
             --env XDG_CACHE_HOME=/app/.build/cache \
             --env XDG_STATE_HOME=/app/.build/state \
+            --env XDG_CONFIG_HOME=/app/.build/config \
             "$OB_PUBLICATION_DIR/image.sif" \
             /opt/optimization-bench-venv/bin/python \
-            -m marimo run /app/optimization-bench.py \
+            -B -m marimo run /app/optimization-bench.py \
             --host 127.0.0.1 \
             --port 2718 \
             --headless \
@@ -357,7 +590,7 @@ jobs:
           )"
 
           if [[ ! "$OB_SIF_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "The SIF publication did not return a valid artifact digest." >&2
+            echo "The SIF publication did not return a valid digest." >&2
             exit 1
           fi
 
@@ -381,9 +614,27 @@ jobs:
             "$OB_PUBLICATION_DIR/downloaded.sif" \
             | sha256sum --check
 
-      - name: Update the SIF convenience tag
-        id: alias
-        if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Promote the OCI convenience tag
+        id: alias-oci
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+
+          oras tag \
+            --registry-config "$APPTAINER_AUTH_FILE" \
+            "$OB_OCI_IMAGE@$OB_OCI_DIGEST" \
+            "$OB_TARGET"
+
+          OB_ACTUAL="$(
+            oras resolve \
+              --registry-config "$APPTAINER_AUTH_FILE" \
+              "$OB_OCI_IMAGE:$OB_TARGET"
+          )"
+          test "$OB_ACTUAL" = "$OB_OCI_DIGEST"
+
+      - name: Promote the SIF convenience tag
+        id: alias-sif
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
         env:
           OB_SIF_DIGEST: ${{ steps.publish.outputs.digest }}
         run: |
@@ -394,6 +645,13 @@ jobs:
             "$OB_SIF_IMAGE@$OB_SIF_DIGEST" \
             "$OB_TARGET"
 
+          OB_ACTUAL="$(
+            oras resolve \
+              --registry-config "$APPTAINER_AUTH_FILE" \
+              "$OB_SIF_IMAGE:$OB_TARGET"
+          )"
+          test "$OB_ACTUAL" = "$OB_SIF_DIGEST"
+
       - name: Record publication identity and verification
         if: ${{ always() }}
         env:
@@ -401,55 +659,79 @@ jobs:
           OB_SIF_SHA256: ${{ steps.convert.outputs.sha256 }}
           OB_SIF_BYTES: ${{ steps.convert.outputs.bytes }}
           OB_CONVERSION_SECONDS: ${{ steps.convert.outputs.seconds }}
-          OB_VERIFIED: ${{ steps.verify.outcome == 'success' }}
-          OB_ALIAS_OUTCOME: ${{ steps.alias.outcome }}
+          OB_OCI_STACK_OUTCOME: ${{ needs.verify-oci.outputs.stack_outcome }}
+          OB_OCI_VERIFY_ATTEMPT: ${{ needs.verify-oci.outputs.attempt }}
+          OB_SIF_STACK_OUTCOME: ${{ steps.stack.outcome || 'not-run' }}
+          OB_STARTUP_OUTCOME: ${{ steps.startup.outcome || 'not-run' }}
+          OB_ROUNDTRIP_OUTCOME: ${{ steps.verify.outcome || 'not-run' }}
+          OB_OCI_ALIAS_OUTCOME: ${{ steps.alias-oci.outcome || 'not-run' }}
+          OB_SIF_ALIAS_OUTCOME: ${{ steps.alias-sif.outcome || 'not-run' }}
+          OB_BUILD_RUNNER_IMAGE: ${{ needs.publish-oci.outputs.runner_image }}
+          OB_VERIFY_RUNNER_IMAGE: ${{ needs.verify-oci.outputs.runner_image }}
+          OB_BUILDX_ACTUAL: ${{ needs.publish-oci.outputs.buildx_version }}
+          OB_BUILDKIT_ACTUAL: ${{ needs.publish-oci.outputs.buildkit_version }}
+          OB_APPTAINER_ACTUAL: ${{ steps.tools.outputs.apptainer_version }}
+          OB_ORAS_ACTUAL: ${{ steps.tools.outputs.oras_version }}
         run: |
           set -euo pipefail
 
           OB_RECORD_DIR="$RUNNER_TEMP/sif-publication"
           mkdir -p "$OB_RECORD_DIR"
 
-          jq -n \
-            --arg source_revision "$GITHUB_SHA" \
-            --arg target "$OB_TARGET" \
-            --arg workflow_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
-            --arg oci_reference "$OB_OCI_IMAGE@$OB_OCI_DIGEST" \
-            --arg oci_tag "$OB_OCI_IMAGE:$OB_OCI_TAG" \
-            --arg sif_repository "${OB_OCI_IMAGE}-sif" \
-            --arg sif_digest "$OB_SIF_DIGEST" \
-            --arg sif_sha256 "$OB_SIF_SHA256" \
-            --arg sif_bytes "$OB_SIF_BYTES" \
-            --arg conversion_seconds "$OB_CONVERSION_SECONDS" \
-            --arg apptainer_version "$APPTAINER_VERSION" \
-            --arg alias_outcome "$OB_ALIAS_OUTCOME" \
-            --argjson verified "$OB_VERIFIED" \
-            '{
-              source_revision: $source_revision,
-              target: $target,
+          jq -n '
+            def optional:
+              if . == "" then null else . end;
+            def number_or_null:
+              if . == null or . == "" then null else tonumber end;
+            {
+              source_revision: env.GITHUB_SHA,
+              target: env.OB_TARGET,
+              stack_profile: env.OB_PROFILE,
               platform: "linux/amd64",
-              workflow_url: $workflow_url,
-              oci_reference: $oci_reference,
-              oci_tag: $oci_tag,
+              workflow_url: (
+                env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY
+                + "/actions/runs/" + env.GITHUB_RUN_ID
+                + "/attempts/" + env.GITHUB_RUN_ATTEMPT
+              ),
+              oci_reference: (env.OB_OCI_IMAGE + "@" + env.OB_OCI_DIGEST),
+              oci_tag: (env.OB_OCI_IMAGE + ":" + env.OB_OCI_TAG),
+              oci_verification_attempt: (
+                env.OB_OCI_VERIFY_ATTEMPT | number_or_null
+              ),
               sif_reference: (
-                if $sif_digest == "" then null
-                else "oras://" + $sif_repository + "@" + $sif_digest
+                if (env.OB_SIF_DIGEST // "") == "" then null
+                else "oras://" + env.OB_SIF_IMAGE + "@" + env.OB_SIF_DIGEST
                 end
               ),
-              sif_file_sha256: $sif_sha256,
-              sif_bytes: (
-                if $sif_bytes == "" then null
-                else ($sif_bytes | tonumber)
-                end
-              ),
+              sif_file_sha256: (env.OB_SIF_SHA256 | optional),
+              sif_bytes: (env.OB_SIF_BYTES | number_or_null),
               conversion_seconds: (
-                if $conversion_seconds == "" then null
-                else ($conversion_seconds | tonumber)
-                end
+                env.OB_CONVERSION_SECONDS | number_or_null
               ),
-              apptainer_version: $apptainer_version,
-              sif_roundtrip_verified: $verified,
-              convenience_tag_update: $alias_outcome
-            }' > "$OB_RECORD_DIR/publication.json"
+              checks: {
+                oci_stack_guard: env.OB_OCI_STACK_OUTCOME,
+                sif_stack_guard: env.OB_SIF_STACK_OUTCOME,
+                notebook_http_startup: env.OB_STARTUP_OUTCOME,
+                sif_roundtrip: env.OB_ROUNDTRIP_OUTCOME
+              },
+              convenience_tag_updates: {
+                oci: env.OB_OCI_ALIAS_OUTCOME,
+                sif: env.OB_SIF_ALIAS_OUTCOME
+              },
+              tool_versions: {
+                buildx: env.OB_BUILDX_ACTUAL,
+                buildkit: env.OB_BUILDKIT_ACTUAL,
+                buildkit_image: env.OB_BUILDKIT_IMAGE,
+                apptainer: (env.OB_APPTAINER_ACTUAL | optional),
+                oras: (env.OB_ORAS_ACTUAL | optional)
+              },
+              runner_images: {
+                build: env.OB_BUILD_RUNNER_IMAGE,
+                oci_verification: env.OB_VERIFY_RUNNER_IMAGE,
+                sif_publication: env.OB_RUNNER_IMAGE
+              }
+            }
+          ' > "$OB_RECORD_DIR/publication.json"
 
           {
             echo "### SIF publication record"
@@ -459,15 +741,16 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Retain publication record and startup diagnostics
+      - name: Retain publication record and diagnostics
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sif-publication-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 30
           if-no-files-found: warn
           path: |
             ${{ runner.temp }}/sif-publication/publication.json
+            ${{ runner.temp }}/sif-publication/stack-sif.log
             ${{ runner.temp }}/sif-publication/startup.log
 
       - name: Remove the registry login
