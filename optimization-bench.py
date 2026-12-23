@@ -24,6 +24,7 @@ def _():
     build_report_assembly = importlib.reload(build_report_assembly)
     from src.build import report_selector as build_report_selector
     build_report_selector = importlib.reload(build_report_selector)
+
     from src.benchmark.config import (
         ExecutionConfig,
         MatrixConfig,
@@ -38,19 +39,12 @@ def _():
         compute_arithmetic_intensity_flops_per_byte,
         compute_vector_compute_efficiency_percent,
     )
-    format_assembly_report_dataframe = (
-        build_report_assembly.format_assembly_report_dataframe
-    )
-    native_option_slug = build_report_selector.native_option_slug
-    matching_vector_report_rows = build_report_selector.matching_vector_report_rows
     from src.benchmark.worker import benchmark_worker
+    from src.build.compiler_options import compiler_policy
     from src.methods.fortran_composer import selected_affinity_profile_for_cpu_ids
     from src.monitors.cpu_frequency import read_selected_cpu_frequency_summary
     from src.monitors.perf import read_perf_status
-    from src.system.compilers import (
-        detect_compiler_version,
-        discover_available_compilers,
-    )
+    from src.system.compilers import discover_compilers
     from src.system.cpu import (
         compute_theoretical_flops_per_cycle,
         compute_theoretical_flops_per_cycle_per_core,
@@ -63,28 +57,61 @@ def _():
     from src.system.gpu import discover_gpus
     from src.system.libraries import discover_available_libraries
     from src.system.memory import discover_memory
-    from src.system.runtimes import discover_available_openmp_runtimes
+    from src.system.runtimes import discover_openmp_runtimes
 
-    SUPPORTED_FORTRAN_COMPILERS = getattr(
-        benchmark_config,
-        "SUPPORTED_FORTRAN_COMPILERS",
-        None,
-    ) or getattr(benchmark_config, "SUPPORTED_FORTRAN_NAIVE_COMPILERS")
-    SUPPORTED_CPP_COMPILERS = benchmark_config.SUPPORTED_CPP_COMPILERS
+    format_assembly_report_dataframe = (
+        build_report_assembly.format_assembly_report_dataframe
+    )
+    native_option_slug = build_report_selector.native_option_slug
+    matching_vector_report_rows = build_report_selector.matching_vector_report_rows
+
     SUPPORTED_NATIVE_CPU_TARGETS = benchmark_config.SUPPORTED_NATIVE_CPU_TARGETS
     SUPPORTED_NATIVE_OPTIMIZATION_LEVELS = (
         benchmark_config.SUPPORTED_NATIVE_OPTIMIZATION_LEVELS
     )
-    available_fortran_compilers = discover_available_compilers(
-        SUPPORTED_FORTRAN_COMPILERS
-    )
-    available_cpp_compilers = discover_available_compilers(SUPPORTED_CPP_COMPILERS)
-    available_fortran_libraries = discover_available_libraries()
-    available_openmp_runtimes = discover_available_openmp_runtimes()
 
-    gfortran16_available = available_fortran_compilers.get("gfortran-16", False)
-    ifx_version = detect_compiler_version("ifx")
-    icpx_version = detect_compiler_version("icpx")
+    compiler_statuses = discover_compilers(
+        (
+            *benchmark_config.SUPPORTED_CPP_COMPILERS,
+            *benchmark_config.SUPPORTED_FORTRAN_COMPILERS,
+        )
+    )
+    _openmp_runtimes = discover_openmp_runtimes()
+    _available_libraries = discover_available_libraries()
+
+    compiler_unavailability = {}
+    for _compiler_id, _status in compiler_statuses.items():
+        if not _status.available:
+            compiler_unavailability[_compiler_id] = _status.reason
+        else:
+            _runtime_id = compiler_policy(_compiler_id).openmp_runtime
+            _runtime = _openmp_runtimes[_runtime_id]
+            compiler_unavailability[_compiler_id] = (
+                ""
+                if _runtime.available
+                else f"{_runtime_id}: {_runtime.reason}"
+            )
+
+    # The BLAS wrappers do not themselves require GNU OpenMP.
+    # Their selected math backend determines the runtime requirement.
+    _wrapper_available = compiler_statuses["gfortran-16"].available
+    math_library_availability = {
+        "fortran_openblas": (
+            _wrapper_available
+            and _available_libraries["openblas"]
+            and _openmp_runtimes["gnu_openmp"].available
+        ),
+        "fortran_mkl_gnu_openmp": (
+            _wrapper_available
+            and _available_libraries["mkl"]
+            and _openmp_runtimes["gnu_openmp"].available
+        ),
+        "fortran_mkl_intel_openmp": (
+            _wrapper_available
+            and _available_libraries["mkl"]
+            and _openmp_runtimes["intel_openmp"].available
+        ),
+    }
 
     from src.build import fortran as fortran_build_module
     fortran_build_module = importlib.reload(fortran_build_module)
@@ -92,12 +119,12 @@ def _():
     cpp_build_module = importlib.reload(cpp_build_module)
 
     def format_fortran_compiler_name(compiler):
-        if compiler.startswith("gfortran-"):
+        if compiler.startswith(("gfortran-", "flang-")):
             return compiler.replace("-", "")
-        if compiler.startswith("flang-"):
-            return compiler.replace("-", "")
-        if compiler == "ifx" and ifx_version:
-            return f"ifx{ifx_version}"
+        if compiler == "ifx":
+            _version = compiler_statuses["ifx"].version
+            if _version:
+                return f"ifx{_version}"
         return compiler.replace("-", "")
 
     def format_cpp_compiler_name(compiler):
@@ -105,8 +132,10 @@ def _():
             return compiler.replace("++-", "xx")
         if compiler.startswith("clang++-"):
             return compiler.replace("++-", "")
-        if compiler == "icpx" and icpx_version:
-            return f"icpx{icpx_version}"
+        if compiler == "icpx":
+            _version = compiler_statuses["icpx"].version
+            if _version:
+                return f"icpx{_version}"
         return compiler.replace("++", "xx").replace("-", "")
 
     def format_method_display_name(method_name):
@@ -125,16 +154,19 @@ def _():
         return method_name
 
     return (
-        SUPPORTED_DTYPES,
+        ExecutionConfig,
+        MatrixConfig,
+        MonitoringConfig,
         SUPPORTED_AGGREGATION_MODES,
-        available_cpp_compilers,
-        available_fortran_compilers,
-        available_fortran_libraries,
-        available_openmp_runtimes,
+        SUPPORTED_DTYPES,
+        SUPPORTED_NATIVE_CPU_TARGETS,
+        SUPPORTED_NATIVE_OPTIMIZATION_LEVELS,
         benchmark_worker,
         build_benchmark_job,
         build_compiled_cpp_method_name,
         build_compiled_fortran_method_name,
+        compiler_statuses,
+        compiler_unavailability,
         compute_arithmetic_intensity_flops_per_byte,
         compute_theoretical_flops_per_cycle,
         compute_theoretical_flops_per_cycle_per_core,
@@ -145,16 +177,14 @@ def _():
         discover_gpus,
         discover_memory,
         format_assembly_report_dataframe,
-        format_method_display_name,
         format_cpu_id_list,
+        format_method_display_name,
         go,
-        gfortran16_available,
-        icpx_version,
-        ifx_version,
+        matching_vector_report_rows,
         math,
+        math_library_availability,
         mo,
         mp,
-        matching_vector_report_rows,
         native_option_slug,
         os,
         parse_cpu_affinity_spec,
@@ -164,10 +194,6 @@ def _():
         read_perf_status,
         read_selected_cpu_frequency_summary,
         selected_affinity_profile_for_cpu_ids,
-        SUPPORTED_FORTRAN_COMPILERS,
-        SUPPORTED_CPP_COMPILERS,
-        SUPPORTED_NATIVE_CPU_TARGETS,
-        SUPPORTED_NATIVE_OPTIMIZATION_LEVELS,
     )
 
 
@@ -784,15 +810,13 @@ def _(
     SUPPORTED_DTYPES,
     SUPPORTED_NATIVE_CPU_TARGETS,
     SUPPORTED_NATIVE_OPTIMIZATION_LEVELS,
-    available_cpp_compilers,
-    available_fortran_compilers,
-    available_fortran_libraries,
-    available_openmp_runtimes,
-    gfortran16_available,
-    icpx_version,
-    ifx_version,
+    compiler_statuses,
+    compiler_unavailability,
+    math_library_availability,
     mo,
 ):
+    from html import escape as _escape
+
     dim_M = mo.ui.number(start=1024, step=256, label="M", value=4096)
     dim_N = mo.ui.number(start=1024, step=256, label="N", value=4096)
     dim_K = mo.ui.number(start=1024, step=256, label="K", value=4096)
@@ -802,130 +826,98 @@ def _(
         label="dtype",
     )
 
-    def availability_labeled_checkbox(
-        *,
-        value,
-        label,
-        available,
-    ):
-        checkbox = mo.ui.checkbox(
-            value=value if available else False,
-            label=label if available else "",
-            disabled=not available,
+    def _compiler_checkbox(_status):
+        _definition = _status.definition
+        _reason = compiler_unavailability[_definition.identifier]
+        _label = _definition.display_name
+        if _definition.vendor == "intel" and _status.version:
+            _label = f"{_label} {_status.version}"
+        _title = _escape(_reason or _status.banner, quote=True)
+        _style = ' style="color: #8a8a8a"' if _reason else ""
+        return mo.ui.checkbox(
+            value=False,
+            label=(
+                f'<span title="{_title}"{_style}>'
+                f"{_escape(_label)}</span>"
+            ),
+            disabled=bool(_reason),
         )
-        control = (
-            checkbox
-            if available
+
+    cpp_compilers = mo.ui.dictionary(
+        {
+            _identifier: _compiler_checkbox(_status)
+            for _identifier, _status in compiler_statuses.items()
+            if _status.definition.language == "cpp"
+        }
+    )
+    fortran_compilers = mo.ui.dictionary(
+        {
+            _identifier: _compiler_checkbox(_status)
+            for _identifier, _status in compiler_statuses.items()
+            if _status.definition.language == "fortran"
+        }
+    )
+
+    def _library_checkbox(_label, _available):
+        _checkbox = mo.ui.checkbox(
+            value=False,
+            label=_label if _available else "",
+            disabled=not _available,
+        )
+        _control = (
+            _checkbox
+            if _available
             else mo.hstack(
                 [
-                    checkbox,
-                    mo.md(f'<span style="color: #8a8a8a">{label}</span>'),
+                    _checkbox,
+                    mo.md(
+                        '<span style="color: #8a8a8a">'
+                        f"{_escape(_label)}</span>"
+                    ),
                 ],
                 justify="start",
                 align="center",
                 gap=0.25,
             )
         )
-        return checkbox, control
+        return _checkbox, _control
 
     method_numpy = mo.ui.checkbox(value=False, label="NumPy OpenBLAS")
     method_numba_naive = mo.ui.checkbox(value=False, label="Numba naive")
     method_numba_optimized = mo.ui.checkbox(value=False, label="Numba optimized")
-    _fortran_compiler_available = available_fortran_compilers.get
-    _cpp_compiler_available = available_cpp_compilers.get
-    method_cpp_naive = mo.ui.checkbox(
-        value=False,
-        label="Naive",
-    )
-    method_cpp_optimized = mo.ui.checkbox(
-        value=False,
-        label="Optimized",
-    )
-    method_cpp_experimental = mo.ui.checkbox(
-        value=False,
-        label="Experimental",
-    )
-    (
-        method_fortran_openblas,
-        method_fortran_openblas_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="OpenBLAS + GNU OpenMP *",
-        available=(
-            available_fortran_libraries["openblas"]
-            and available_openmp_runtimes["gnu_openmp"]
-            and gfortran16_available
-        ),
-    )
-    method_fortran_naive = mo.ui.checkbox(
-        value=False,
-        label="Naive",
-    )
-    method_fortran_optimized = mo.ui.checkbox(
-        value=False,
-        label="Optimized",
-    )
+
+    method_cpp_naive = mo.ui.checkbox(value=False, label="Naive")
+    method_cpp_optimized = mo.ui.checkbox(value=False, label="Optimized")
+    method_cpp_experimental = mo.ui.checkbox(value=False, label="Experimental")
+    method_fortran_naive = mo.ui.checkbox(value=False, label="Naive")
+    method_fortran_optimized = mo.ui.checkbox(value=False, label="Optimized")
     method_fortran_experimental = mo.ui.checkbox(
         value=False,
         label="Experimental",
     )
+
+    (
+        method_fortran_openblas,
+        method_fortran_openblas_control,
+    ) = _library_checkbox(
+        "OpenBLAS + GNU OpenMP *",
+        math_library_availability["fortran_openblas"],
+    )
     (
         method_fortran_mkl_gnu_openmp,
         method_fortran_mkl_gnu_openmp_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="Intel MKL + GNU OpenMP *",
-        available=(
-            available_fortran_libraries["mkl"]
-            and available_openmp_runtimes["gnu_openmp"]
-            and gfortran16_available
-        ),
+    ) = _library_checkbox(
+        "Intel MKL + GNU OpenMP *",
+        math_library_availability["fortran_mkl_gnu_openmp"],
     )
     (
         method_fortran_mkl_intel_openmp,
         method_fortran_mkl_intel_openmp_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="Intel MKL + Intel OpenMP *",
-        available=(
-            available_fortran_libraries["mkl"]
-            and available_openmp_runtimes["intel_openmp"]
-            and gfortran16_available
-        ),
+    ) = _library_checkbox(
+        "Intel MKL + Intel OpenMP *",
+        math_library_availability["fortran_mkl_intel_openmp"],
     )
-    (
-        fortran_compiler_gfortran15,
-        fortran_compiler_gfortran15_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="gfortran-15",
-        available=_fortran_compiler_available("gfortran-15", False),
-    )
-    (
-        fortran_compiler_gfortran16,
-        fortran_compiler_gfortran16_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="gfortran-16",
-        available=_fortran_compiler_available("gfortran-16", False),
-    )
-    (
-        fortran_compiler_flang22,
-        fortran_compiler_flang22_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="flang-22",
-        available=_fortran_compiler_available("flang-22", False),
-    )
-    fortran_compiler_ifx_label = f"ifx {ifx_version}" if ifx_version else "ifx"
-    (
-        fortran_compiler_ifx,
-        fortran_compiler_ifx_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label=fortran_compiler_ifx_label,
-        available=_fortran_compiler_available("ifx", False),
-    )
+
     native_optimization = mo.ui.radio(
         options=list(SUPPORTED_NATIVE_OPTIMIZATION_LEVELS),
         value="O3",
@@ -936,62 +928,15 @@ def _(
         value="native",
         label="CPU target",
     )
-    native_fast_math = mo.ui.checkbox(
-        value=False,
-        label="Fast math",
-    )
-    native_loop_unroll = mo.ui.checkbox(
-        value=False,
-        label="loop unroll",
-    )
-    native_debug = mo.ui.checkbox(
-        value=False,
-        label="debug",
-    )
-    (
-        cpp_compiler_gxx15,
-        cpp_compiler_gxx15_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="g++-15",
-        available=_cpp_compiler_available("g++-15", False),
-    )
-    (
-        cpp_compiler_gxx16,
-        cpp_compiler_gxx16_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="g++-16",
-        available=_cpp_compiler_available("g++-16", False),
-    )
-    (
-        cpp_compiler_clang22,
-        cpp_compiler_clang22_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label="clang++-22",
-        available=_cpp_compiler_available("clang++-22", False),
-    )
-    cpp_compiler_icpx_label = f"icpx {icpx_version}" if icpx_version else "icpx"
-    (
-        cpp_compiler_icpx,
-        cpp_compiler_icpx_control,
-    ) = availability_labeled_checkbox(
-        value=False,
-        label=cpp_compiler_icpx_label,
-        available=_cpp_compiler_available("icpx", False),
-    )
+    native_fast_math = mo.ui.checkbox(value=False, label="Fast math")
+    native_loop_unroll = mo.ui.checkbox(value=False, label="loop unroll")
+    native_debug = mo.ui.checkbox(value=False, label="debug")
+
     warmup_repeats = mo.ui.number(
-        start=0,
-        step=1,
-        label="warmups",
-        value=1,
+        start=0, step=1, label="warmups", value=1,
     )
     timed_repeats = mo.ui.number(
-        start=1,
-        step=1,
-        label="timed repeats",
-        value=1,
+        start=1, step=1, label="timed repeats", value=1,
     )
     aggregation_mode = mo.ui.dropdown(
         options=list(SUPPORTED_AGGREGATION_MODES),
@@ -1003,22 +948,13 @@ def _(
         label="Custom warmup dimensions",
     )
     warmup_dim_M = mo.ui.number(
-        start=0,
-        step=128,
-        label="warmup M",
-        value=256,
+        start=0, step=128, label="warmup M", value=256,
     )
     warmup_dim_N = mo.ui.number(
-        start=0,
-        step=128,
-        label="warmup N",
-        value=256,
+        start=0, step=128, label="warmup N", value=256,
     )
     warmup_dim_K = mo.ui.number(
-        start=0,
-        step=128,
-        label="warmup K",
-        value=256,
+        start=0, step=128, label="warmup K", value=256,
     )
 
     benchmark_configuration_controls = mo.vstack(
@@ -1032,39 +968,25 @@ def _(
     benchmark_configuration_controls
     return (
         aggregation_mode,
-        cpp_compiler_clang22,
-        cpp_compiler_clang22_control,
-        cpp_compiler_gxx15,
-        cpp_compiler_gxx15_control,
-        cpp_compiler_gxx16,
-        cpp_compiler_gxx16_control,
-        cpp_compiler_icpx,
-        cpp_compiler_icpx_control,
+        cpp_compilers,
         custom_warmup_dimensions,
         dim_K,
         dim_M,
         dim_N,
         dtype_name,
-        fortran_compiler_flang22,
-        fortran_compiler_flang22_control,
-        fortran_compiler_gfortran15,
-        fortran_compiler_gfortran15_control,
-        fortran_compiler_gfortran16,
-        fortran_compiler_gfortran16_control,
-        fortran_compiler_ifx,
-        fortran_compiler_ifx_control,
+        fortran_compilers,
+        method_cpp_experimental,
         method_cpp_naive,
         method_cpp_optimized,
-        method_cpp_experimental,
-        method_fortran_naive,
-        method_fortran_optimized,
         method_fortran_experimental,
         method_fortran_mkl_gnu_openmp,
         method_fortran_mkl_gnu_openmp_control,
         method_fortran_mkl_intel_openmp,
         method_fortran_mkl_intel_openmp_control,
+        method_fortran_naive,
         method_fortran_openblas,
         method_fortran_openblas_control,
+        method_fortran_optimized,
         method_numba_naive,
         method_numba_optimized,
         method_numpy,
@@ -1094,24 +1016,17 @@ def _(custom_warmup_dimensions, mo, warmup_dim_K, warmup_dim_M, warmup_dim_N):
 
 @app.cell(hide_code=True)
 def _(
-    cpp_compiler_clang22_control,
-    cpp_compiler_gxx15_control,
-    cpp_compiler_gxx16_control,
-    cpp_compiler_icpx_control,
-    fortran_compiler_flang22_control,
-    fortran_compiler_gfortran15_control,
-    fortran_compiler_gfortran16_control,
-    fortran_compiler_ifx_control,
-    gfortran16_available,
+    cpp_compilers,
+    fortran_compilers,
+    method_cpp_experimental,
     method_cpp_naive,
     method_cpp_optimized,
-    method_cpp_experimental,
-    method_fortran_naive,
-    method_fortran_optimized,
     method_fortran_experimental,
     method_fortran_mkl_gnu_openmp_control,
     method_fortran_mkl_intel_openmp_control,
+    method_fortran_naive,
     method_fortran_openblas_control,
+    method_fortran_optimized,
     method_numba_naive,
     method_numba_optimized,
     method_numpy,
@@ -1122,96 +1037,83 @@ def _(
     native_loop_unroll,
     native_optimization,
 ):
-    compiled_cpp_selected = (
+    _compiled_cpp_selected = (
         method_cpp_naive.value
         or method_cpp_optimized.value
         or method_cpp_experimental.value
     )
-    compiled_fortran_selected = (
+    _compiled_fortran_selected = (
         method_fortran_naive.value
         or method_fortran_optimized.value
         or method_fortran_experimental.value
     )
-    compiled_cpp_configuration_controls = (
+
+    _cpp_configuration = (
         mo.vstack(
             [
                 mo.md("**C++ Compiler**"),
-                mo.hstack(
-                    [
-                        cpp_compiler_gxx15_control,
-                        cpp_compiler_gxx16_control,
-                        cpp_compiler_clang22_control,
-                        cpp_compiler_icpx_control,
-                    ],
+                cpp_compilers.hstack(
                     justify="start",
                     align="center",
                     gap=0.5,
                     widths="equal",
                 ),
                 mo.md(
-                    "Fixed flags: `-std=c++20`, `-fPIC`, OpenMP "
-                    "(`-qopenmp` for icpx, `-fopenmp` otherwise), and "
-                    "compiler vector-report flags."
+                    "Fixed flags: `-std=c++20`, `-fPIC`, OpenMP, "
+                    "and compiler vector-report flags."
                 ),
             ]
         )
-        if compiled_cpp_selected
+        if _compiled_cpp_selected
         else mo.md("")
     )
-    compiled_fortran_configuration_controls = (
+    _fortran_configuration = (
         mo.vstack(
             [
                 mo.md("**Fortran Compiler**"),
-                mo.hstack(
-                    [
-                        fortran_compiler_gfortran15_control,
-                        fortran_compiler_gfortran16_control,
-                        fortran_compiler_flang22_control,
-                        fortran_compiler_ifx_control,
-                    ],
+                fortran_compilers.hstack(
                     justify="start",
                     align="center",
                     gap=0.5,
                     widths="equal",
                 ),
                 mo.md(
-                    "Fixed flags: `-fPIC`, OpenMP (`-qopenmp` for ifx, "
-                    "`-fopenmp` otherwise), and compiler vector-report flags."
+                    "Fixed flags: `-fPIC`, OpenMP, "
+                    "and compiler vector-report flags."
                 ),
             ]
         )
-        if compiled_fortran_selected
+        if _compiled_fortran_selected
         else mo.md("")
     )
-    compiled_native_option_controls = (
+    _native_options = (
         mo.vstack(
             [
                 mo.md("**Compiler Options**"),
-                mo.hstack([
-                    mo.hstack([native_optimization]),
-                    mo.hstack([native_cpu_target]),
-                    mo.vstack(
-                        [
-                            native_fast_math,
-                            native_loop_unroll,
-                            native_debug,
-                        ]
-                    ),
-                ]),
+                mo.hstack(
+                    [
+                        mo.hstack([native_optimization]),
+                        mo.hstack([native_cpu_target]),
+                        mo.vstack(
+                            [
+                                native_fast_math,
+                                native_loop_unroll,
+                                native_debug,
+                            ]
+                        ),
+                    ]
+                ),
             ]
         )
-        if compiled_cpp_selected or compiled_fortran_selected
+        if _compiled_cpp_selected or _compiled_fortran_selected
         else mo.md("")
     )
+
     benchmark_method_controls = mo.vstack(
         [
             mo.md("**Python Methods**"),
             mo.hstack(
-                [
-                    method_numpy,
-                    method_numba_naive,
-                    method_numba_optimized,
-                ],
+                [method_numpy, method_numba_naive, method_numba_optimized],
                 justify="start",
                 align="center",
                 gap=0.5,
@@ -1242,7 +1144,7 @@ def _(
                 gap=0.5,
                 widths="equal",
             ),
-            compiled_fortran_configuration_controls,
+            _fortran_configuration,
             mo.md("**Compiled C++ Methods**"),
             mo.hstack(
                 [
@@ -1255,8 +1157,8 @@ def _(
                 gap=0.5,
                 widths="equal",
             ),
-            compiled_cpp_configuration_controls,
-            compiled_native_option_controls,
+            _cpp_configuration,
+            _native_options,
         ]
     )
     benchmark_method_controls
@@ -1265,18 +1167,15 @@ def _(
 
 @app.cell(hide_code=True)
 def _(
+    ExecutionConfig,
+    MatrixConfig,
+    MonitoringConfig,
     aggregation_mode,
-    available_cpp_compilers,
-    available_fortran_compilers,
-    available_fortran_libraries,
-    available_openmp_runtimes,
     build_benchmark_job,
     build_compiled_cpp_method_name,
     build_compiled_fortran_method_name,
-    cpp_compiler_clang22,
-    cpp_compiler_gxx15,
-    cpp_compiler_gxx16,
-    cpp_compiler_icpx,
+    compiler_unavailability,
+    cpp_compilers,
     cpu_affinity_custom,
     cpu_affinity_preset,
     custom_warmup_dimensions,
@@ -1286,20 +1185,17 @@ def _(
     discovered_system,
     dtype_name,
     execution_target,
-    fortran_compiler_flang22,
-    fortran_compiler_gfortran15,
-    fortran_compiler_gfortran16,
-    fortran_compiler_ifx,
-    gfortran16_available,
+    fortran_compilers,
+    math_library_availability,
+    method_cpp_experimental,
     method_cpp_naive,
     method_cpp_optimized,
-    method_cpp_experimental,
-    method_fortran_naive,
-    method_fortran_optimized,
     method_fortran_experimental,
     method_fortran_mkl_gnu_openmp,
     method_fortran_mkl_intel_openmp,
+    method_fortran_naive,
     method_fortran_openblas,
+    method_fortran_optimized,
     method_numba_naive,
     method_numba_optimized,
     method_numpy,
@@ -1316,191 +1212,113 @@ def _(
     warmup_dim_N,
     warmup_repeats,
 ):
-    selected_methods = []
-    selected_method_error = None
-    if method_numpy.value:
-        selected_methods.append("numpy_openblas")
-    if method_numba_naive.value:
-        selected_methods.append("numba_naive")
-    if method_numba_optimized.value:
-        selected_methods.append("numba_optimized")
-    if (
-        method_cpp_naive.value
-        or method_cpp_optimized.value
-        or method_cpp_experimental.value
-    ):
-        _cpp_compiler_available = available_cpp_compilers.get
-        selected_cpp_compilers = []
-        if cpp_compiler_gxx15.value and _cpp_compiler_available("g++-15", False):
-            selected_cpp_compilers.append("g++-15")
-        if cpp_compiler_gxx16.value and _cpp_compiler_available("g++-16", False):
-            selected_cpp_compilers.append("g++-16")
-        if (
-            cpp_compiler_clang22.value
-            and _cpp_compiler_available("clang++-22", False)
-        ):
-            selected_cpp_compilers.append("clang++-22")
-        if cpp_compiler_icpx.value and _cpp_compiler_available("icpx", False):
-            selected_cpp_compilers.append("icpx")
-        if not selected_cpp_compilers:
-            selected_method_error = (
-                "Select at least one C++ compiler before enabling "
-                "a compiled C++ method."
-            )
-        for selected_cpp_compiler in selected_cpp_compilers:
-            if method_cpp_naive.value:
-                selected_methods.append(
-                    build_compiled_cpp_method_name(
-                        method="naive",
-                        compiler=selected_cpp_compiler,
-                        optimization=native_optimization.value,
-                        cpu_target=native_cpu_target.value,
-                        fast_math=native_fast_math.value,
-                        loop_unroll=native_loop_unroll.value,
-                        debug=native_debug.value,
-                    )
-                )
-            if method_cpp_optimized.value:
-                selected_methods.append(
-                    build_compiled_cpp_method_name(
-                        method="optimized",
-                        compiler=selected_cpp_compiler,
-                        optimization=native_optimization.value,
-                        cpu_target=native_cpu_target.value,
-                        fast_math=native_fast_math.value,
-                        loop_unroll=native_loop_unroll.value,
-                        debug=native_debug.value,
-                    )
-                )
-            if method_cpp_experimental.value:
-                selected_methods.append(
-                    build_compiled_cpp_method_name(
-                        method="experimental",
-                        compiler=selected_cpp_compiler,
-                        optimization=native_optimization.value,
-                        cpu_target=native_cpu_target.value,
-                        fast_math=native_fast_math.value,
-                        loop_unroll=native_loop_unroll.value,
-                        debug=native_debug.value,
-                    )
-                )
-    if (
-        method_fortran_naive.value
-        or method_fortran_optimized.value
-        or method_fortran_experimental.value
-    ):
-        _fortran_compiler_available = available_fortran_compilers.get
-        selected_fortran_compilers = []
-        if (
-            fortran_compiler_gfortran15.value
-            and _fortran_compiler_available("gfortran-15", False)
-        ):
-            selected_fortran_compilers.append("gfortran-15")
-        if (
-            fortran_compiler_gfortran16.value
-            and _fortran_compiler_available("gfortran-16", False)
-        ):
-            selected_fortran_compilers.append("gfortran-16")
-        if (
-            fortran_compiler_flang22.value
-            and _fortran_compiler_available("flang-22", False)
-        ):
-            selected_fortran_compilers.append("flang-22")
-        if fortran_compiler_ifx.value and _fortran_compiler_available("ifx", False):
-            selected_fortran_compilers.append("ifx")
-        if not selected_fortran_compilers:
-            selected_method_error = (
-                "Select at least one Fortran compiler before enabling "
-                "a compiled Fortran method."
-            )
-        for selected_fortran_compiler in selected_fortran_compilers:
-            if method_fortran_naive.value:
-                selected_methods.append(
-                    build_compiled_fortran_method_name(
-                        method="naive",
-                        compiler=selected_fortran_compiler,
-                        optimization=native_optimization.value,
-                        cpu_target=native_cpu_target.value,
-                        fast_math=native_fast_math.value,
-                        loop_unroll=native_loop_unroll.value,
-                        debug=native_debug.value,
-                    )
-                )
-            if method_fortran_optimized.value:
-                selected_methods.append(
-                    build_compiled_fortran_method_name(
-                        method="optimized",
-                        compiler=selected_fortran_compiler,
-                        optimization=native_optimization.value,
-                        cpu_target=native_cpu_target.value,
-                        fast_math=native_fast_math.value,
-                        loop_unroll=native_loop_unroll.value,
-                        debug=native_debug.value,
-                    )
-                )
-            if method_fortran_experimental.value:
-                selected_methods.append(
-                    build_compiled_fortran_method_name(
-                        method="experimental",
-                        compiler=selected_fortran_compiler,
-                        optimization=native_optimization.value,
-                        cpu_target=native_cpu_target.value,
-                        fast_math=native_fast_math.value,
-                        loop_unroll=native_loop_unroll.value,
-                        debug=native_debug.value,
-                    )
-                )
-    if (
-        method_fortran_openblas.value
-        and available_fortran_libraries["openblas"]
-        and available_openmp_runtimes["gnu_openmp"]
-        and gfortran16_available
-    ):
-        selected_methods.append("fortran_openblas")
-    if (
-        method_fortran_mkl_gnu_openmp.value
-        and available_fortran_libraries["mkl"]
-        and available_openmp_runtimes["gnu_openmp"]
-        and gfortran16_available
-    ):
-        selected_methods.append("fortran_mkl_gnu_openmp")
-    if (
-        method_fortran_mkl_intel_openmp.value
-        and available_fortran_libraries["mkl"]
-        and available_openmp_runtimes["intel_openmp"]
-        and gfortran16_available
-    ):
-        selected_methods.append("fortran_mkl_intel_openmp")
-
     try:
-        if selected_method_error is not None:
-            raise ValueError(selected_method_error)
-        available_affinity_presets = discovered_system["cpu"]["affinity_presets"]
-        chosen_affinity_name = cpu_affinity_preset.value
-        if chosen_affinity_name == "custom":
-            chosen_affinity_cpu_ids = parse_cpu_affinity_spec(
+        _selected_methods = []
+        for _name, _control in (
+            ("numpy_openblas", method_numpy),
+            ("numba_naive", method_numba_naive),
+            ("numba_optimized", method_numba_optimized),
+        ):
+            if _control.value:
+                _selected_methods.append(_name)
+
+        _native_arguments = {
+            "optimization": native_optimization.value,
+            "cpu_target": native_cpu_target.value,
+            "fast_math": native_fast_math.value,
+            "loop_unroll": native_loop_unroll.value,
+            "debug": native_debug.value,
+        }
+        for _language, _selector, _variants, _build_name in (
+            (
+                "C++",
+                cpp_compilers,
+                (
+                    ("naive", method_cpp_naive),
+                    ("optimized", method_cpp_optimized),
+                    ("experimental", method_cpp_experimental),
+                ),
+                build_compiled_cpp_method_name,
+            ),
+            (
+                "Fortran",
+                fortran_compilers,
+                (
+                    ("naive", method_fortran_naive),
+                    ("optimized", method_fortran_optimized),
+                    ("experimental", method_fortran_experimental),
+                ),
+                build_compiled_fortran_method_name,
+            ),
+        ):
+            _enabled_variants = tuple(
+                _variant
+                for _variant, _control in _variants
+                if _control.value
+            )
+            if not _enabled_variants:
+                continue
+
+            _selected_compilers = tuple(
+                _identifier
+                for _identifier, _selected in _selector.value.items()
+                if _selected
+            )
+            if not _selected_compilers:
+                raise ValueError(
+                    f"Select at least one {_language} compiler before "
+                    f"enabling a compiled {_language} method."
+                )
+
+            for _identifier in _selected_compilers:
+                _reason = compiler_unavailability[_identifier]
+                if _reason:
+                    raise ValueError(f"{_identifier}: {_reason}")
+                for _variant in _enabled_variants:
+                    _selected_methods.append(
+                        _build_name(
+                            method=_variant,
+                            compiler=_identifier,
+                            **_native_arguments,
+                        )
+                    )
+
+        for _name, _control in (
+            ("fortran_openblas", method_fortran_openblas),
+            ("fortran_mkl_gnu_openmp", method_fortran_mkl_gnu_openmp),
+            ("fortran_mkl_intel_openmp", method_fortran_mkl_intel_openmp),
+        ):
+            if _control.value:
+                if not math_library_availability[_name]:
+                    raise ValueError(
+                        f"Required compiler, library, or OpenMP runtime "
+                        f"is unavailable for `{_name}`."
+                    )
+                _selected_methods.append(_name)
+
+        _affinity_presets = discovered_system["cpu"]["affinity_presets"]
+        _affinity_name = cpu_affinity_preset.value
+        if _affinity_name == "custom":
+            _affinity_cpu_ids = parse_cpu_affinity_spec(
                 cpu_affinity_custom.value,
                 discovered_system["cpu"]["allowed_cpu_ids"],
             )
         else:
-            chosen_affinity_cpu_ids = available_affinity_presets[
-                chosen_affinity_name
-            ]["cpu_ids"]
-        chosen_cpu_thread_count = len(chosen_affinity_cpu_ids)
+            _affinity_cpu_ids = _affinity_presets[_affinity_name]["cpu_ids"]
 
-        matrix_config = MatrixConfig(
+        _matrix_config = MatrixConfig(
             m=dim_M.value,
             k=dim_K.value,
             n=dim_N.value,
             dtype_name=dtype_name.value,
         )
-        execution_config = ExecutionConfig(
+        _execution_config = ExecutionConfig(
             execution_target=execution_target.value,
-            cpu_thread_count=chosen_cpu_thread_count,
-            cpu_affinity_name=chosen_affinity_name,
-            cpu_affinity_cpu_ids=chosen_affinity_cpu_ids,
+            cpu_thread_count=len(_affinity_cpu_ids),
+            cpu_affinity_name=_affinity_name,
+            cpu_affinity_cpu_ids=_affinity_cpu_ids,
         )
-        monitoring_config = MonitoringConfig(
+        _monitoring_config = MonitoringConfig(
             monitoring_profile=monitoring_profile,
             warmup_repeats=int(warmup_repeats.value),
             timed_repeats=int(timed_repeats.value),
@@ -1522,15 +1340,16 @@ def _(
             ),
         )
         job = build_benchmark_job(
-            matrix_config,
-            execution_config,
-            monitoring_config,
-            selected_methods,
+            _matrix_config,
+            _execution_config,
+            _monitoring_config,
+            _selected_methods,
         )
         job_error = None
-    except ValueError as exc:
+    except ValueError as _error:
         job = None
-        job_error = str(exc)
+        job_error = str(_error)
+
     return job, job_error
 
 
@@ -3724,8 +3543,7 @@ def _(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-        # Vectorization / Assembly Report
-
+    # Vectorization / Assembly Report
     """)
     return
 

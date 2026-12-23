@@ -8,7 +8,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from src.build.compiler_options import enabled_option, native_option_slug
+from src.build.compiler_options import native_build_flags, native_option_slug
 from src.build.cpp import build_cpp_kernel
 from src.methods.fortran_composer import selected_affinity_profile_for_cpu_ids
 from src.methods.native_ctypes import (
@@ -16,16 +16,7 @@ from src.methods.native_ctypes import (
     configure_signatures,
     validate_inputs,
 )
-
-
-_COMPILED_CPP_COMPILERS = {
-    "g++-15",
-    "g++-16",
-    "clang++-22",
-    "icpx",
-}
-_COMPILED_CPP_OPTIMIZATION_LEVELS = {"O0", "O2", "O3"}
-_COMPILED_CPP_CPU_TARGETS = {"none", "portable", "native"}
+from src.system.compilers import compiler_definition
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,14 +124,15 @@ def run_cpp_experimental(
 
 def _cpp_naive_spec(options: Mapping[str, str]) -> CppKernelSpec:
     compiler = _cpp_compiler(options)
+    flags = native_build_flags(compiler, options)
     option_slug = native_option_slug(options)
     return CppKernelSpec(
         method_name="cpp_naive",
         build_name=f"naive-{compiler}-{option_slug}",
         source_names=("naive.cpp",),
         compiler=compiler,
-        compile_flags=_cpp_openmp_compile_flags(compiler, options),
-        link_flags=_cpp_openmp_link_flags(compiler),
+        compile_flags=flags.compile_flags,
+        link_flags=flags.link_flags,
         dependency=None,
         library_name=(
             "libgemm_cpp_naive_"
@@ -153,14 +145,15 @@ def _cpp_naive_spec(options: Mapping[str, str]) -> CppKernelSpec:
 
 def _cpp_optimized_spec(options: Mapping[str, str]) -> CppKernelSpec:
     compiler = _cpp_compiler(options)
+    flags = native_build_flags(compiler, options)
     option_slug = native_option_slug(options)
     return CppKernelSpec(
         method_name="cpp_optimized",
         build_name=f"optimized-{compiler}-{option_slug}",
         source_names=("optimized.cpp",),
         compiler=compiler,
-        compile_flags=_cpp_openmp_compile_flags(compiler, options),
-        link_flags=_cpp_openmp_link_flags(compiler),
+        compile_flags=flags.compile_flags,
+        link_flags=flags.link_flags,
         dependency=None,
         library_name=(
             "libgemm_cpp_optimized_"
@@ -173,14 +166,15 @@ def _cpp_optimized_spec(options: Mapping[str, str]) -> CppKernelSpec:
 
 def _cpp_experimental_spec(options: Mapping[str, str]) -> CppKernelSpec:
     compiler = _cpp_compiler(options)
+    flags = native_build_flags(compiler, options)
     option_slug = native_option_slug(options)
     return CppKernelSpec(
         method_name="cpp_experimental",
         build_name=f"experimental-{compiler}-{option_slug}",
         source_names=("experimental.cpp",),
         compiler=compiler,
-        compile_flags=_cpp_openmp_compile_flags(compiler, options),
-        link_flags=_cpp_openmp_link_flags(compiler),
+        compile_flags=flags.compile_flags,
+        link_flags=flags.link_flags,
         dependency=None,
         library_name=(
             "libgemm_cpp_experimental_"
@@ -247,71 +241,13 @@ def _cpp_spec_from_base_name(
 
 def _cpp_compiler(options: Mapping[str, str]) -> str:
     compiler = options.get("compiler", "g++-15")
-    if compiler not in _COMPILED_CPP_COMPILERS:
+    definition = compiler_definition(compiler)
+    if definition.language != "cpp":
         raise ValueError(
-            f"Unsupported compiled C++ compiler `{compiler}`. "
-            f"Expected one of {tuple(sorted(_COMPILED_CPP_COMPILERS))}."
+            f"Compiler `{compiler}` targets `{definition.language}`, "
+            "but a C++ compiler is required."
         )
-    return compiler
-
-
-def _cpp_compile_flags(
-    compiler: str,
-    options: Mapping[str, str],
-) -> tuple[str, ...]:
-    optimization = options.get("optimization", "O3").upper()
-    if optimization not in _COMPILED_CPP_OPTIMIZATION_LEVELS:
-        raise ValueError(
-            f"Unsupported compiled C++ optimization level `{optimization}`. "
-            f"Expected one of {tuple(sorted(_COMPILED_CPP_OPTIMIZATION_LEVELS))}."
-        )
-
-    cpu_target = options.get("cpu_target", "portable").lower()
-    if cpu_target not in _COMPILED_CPP_CPU_TARGETS:
-        raise ValueError(
-            f"Unsupported compiled C++ CPU target `{cpu_target}`. "
-            f"Expected one of {tuple(sorted(_COMPILED_CPP_CPU_TARGETS))}."
-        )
-
-    flags = ["-std=c++20", f"-{optimization}", "-fPIC"]
-    if cpu_target == "portable" and compiler != "icpx":
-        flags.append("-mtune=generic")
-    elif cpu_target == "native":
-        flags.append("-xHost" if compiler == "icpx" else "-march=native")
-    if enabled_option(options, "fast_math"):
-        flags.append("-fp-model=fast=2" if compiler == "icpx" else "-ffast-math")
-    if enabled_option(options, "loop_unroll"):
-        flags.extend(_loop_unroll_flags(compiler))
-    if enabled_option(options, "debug"):
-        flags.extend(("-g", "-fno-omit-frame-pointer"))
-    return tuple(flags)
-
-
-def _cpp_openmp_compile_flags(
-    compiler: str,
-    options: Mapping[str, str],
-) -> tuple[str, ...]:
-    flags = list(_cpp_compile_flags(compiler, options))
-    for openmp_flag in _openmp_parallel_flags(compiler):
-        if openmp_flag not in flags:
-            flags.append(openmp_flag)
-    return tuple(flags)
-
-
-def _cpp_openmp_link_flags(compiler: str) -> tuple[str, ...]:
-    return ("-shared", *_openmp_parallel_flags(compiler))
-
-
-def _openmp_parallel_flags(compiler: str) -> tuple[str, ...]:
-    if compiler == "icpx":
-        return ("-qopenmp",)
-    return ("-fopenmp",)
-
-
-def _loop_unroll_flags(compiler: str) -> tuple[str, ...]:
-    if compiler.startswith("clang++"):
-        return ("-mllvm", "-unroll-threshold=512")
-    return ("-funroll-loops",)
+    return definition.identifier
 
 
 @lru_cache(maxsize=None)
