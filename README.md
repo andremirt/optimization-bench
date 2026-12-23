@@ -37,7 +37,7 @@ A Dockerized marimo notebook for profiling **GEMM (General Matrix Multiplication
   - Numba JIT with naive/optimized custom kernels
   - Fortran with OpenBLAS/IntelMKL
   - Fortran with naive/optimized custom kernels with compiler support for gfortran, flang and ifx
-  - C++ with naive/optimized custom kernels with compiler support for gcc, clang and icx
+  - C++ with naive/optimized custom kernels with compiler support for gcc, clang and icpx
 - *GPU support to be added*
 
 
@@ -49,7 +49,7 @@ A Dockerized marimo notebook for profiling **GEMM (General Matrix Multiplication
 
 Containerized execution is the recommended approach for kernel development. The [project's images](#image-builds-and-publication) provide the notebook, Python environment, and compiler and library stack needed to explore the full benchmark surface.
 
-The direct commands below introduce the notebook execution and development workflows also used inside containers. Running these commands directly on the host requires Python 3.14, uv, and the native compilers and libraries needed by the selected benchmark implementations.
+The direct commands below introduce the notebook execution and development workflows also used inside containers. Running them directly on the host requires Python 3.15.3, uv 0.14.0, and the native compilers and libraries needed by the selected benchmark implementations.
 
 **Numba, C++ and Fortran kernels:** Use the notebook's interactive controls to configure and launch benchmarks. Run the following from the repository root:
 
@@ -83,17 +83,17 @@ To prepare a container environment for these workflows, choose an image target w
 
 ### Image targets
 
-Select a target according to the compiler and library environment required:
+All targets share Python 3.15.3, uv 0.14.0, and a CPU stack comprising GCC/G++/GFortran 15/16, Clang 22/23, Flang 23, GNU OpenMP, LLVM OpenMP 23, and OpenBLAS 0.3.x.
 
-| Target | Base OS | Compilers and libraries |
+| Target | Base OS | Compiler and library environment |
 | --- | --- | --- |
-| `ubuntu` | Ubuntu 26.04 | GNU 15/16, LLVM 22, GNU OpenMP, OpenBLAS |
-| `ubuntu-intel` | Ubuntu 26.04 | Ubuntu target plus Intel oneAPI compilers and MKL |
-| `ubuntu-cuda` | Ubuntu 26.04 | CUDA 13.3.1, GNU/LLVM compiler tools, OpenBLAS |
-| `fedora` | Fedora 44 | GNU 15/16, LLVM 22, GNU OpenMP, OpenBLAS |
-| `fedora-intel` | Fedora 44 | Fedora target plus Intel oneAPI compilers and MKL |
+| `ubuntu` | Ubuntu 26.04 | Shared CPU stack |
+| `ubuntu-intel` | Ubuntu 26.04 | Shared CPU stack plus Intel oneAPI compilers and MKL 2026.3.0 |
+| `ubuntu-cuda` | Ubuntu 26.04 | Shared CPU stack plus CUDA 13.3.1 development tools |
+| `fedora` | Fedora 45 | Shared CPU stack |
+| `fedora-intel` | Fedora 45 | Shared CPU stack plus Intel oneAPI compilers and MKL 2026.3.0 |
 
-The Dockerfile defines the requested packages. Resolved versions depend on base images and package repositories. Selecting the CUDA target provides a CUDA development environment.
+The [Dockerfile](Dockerfile) pins base images by digest, fixes Python, uv, and Intel releases, and selects explicit compiler majors. Build guards reject unexpected stack versions. Python dependencies are locked in `uv.lock`; system-package updates within the declared constraints can change subsequent builds. GPU benchmarks are not yet implemented.
 
 ### Local Docker build
 
@@ -119,7 +119,11 @@ The [publication workflow](.github/workflows/publish-image.yml) builds one selec
 | OCI | `ghcr.io/<owner>/<repo>:ubuntu` | [Docker](#docker-deployment) and [Kubernetes](#kubernetes-deployment) |
 | SIF | `oras://ghcr.io/<owner>/<repo>-sif:ubuntu` | [Slurm with Apptainer](#slurm-deployment) |
 
-Published images target `linux/amd64`. Pushes to `main` build the target configured through repository variable `DOCKER_TARGET`, defaulting to `ubuntu`. For a manual build select the branch and target. Only builds from `main` update target tags such as `:ubuntu`. For builds from other branches, use the versioned tag or digest reported by that workflow run.
+The workflow publishes a versioned OCI image, verifies it by digest, then converts it to SIF. Before updating convenience tags, it verifies the SIF's stack, notebook HTTP startup, and integrity after publication and download.
+
+Published images target `linux/amd64`. Pushes to `main` build the target configured through repository variable `DOCKER_TARGET`, defaulting to `ubuntu`. For a manual build, select the branch and target in GitHub Actions.
+
+Only successful verification on `main` permits updates to convenience tags such as `:ubuntu`. OCI and SIF tags are updated separately. For reproducible deployments or builds from other branches, use the versioned tags or digest references reported by a successfully completed workflow run.
 
 
 ## Docker deployment
