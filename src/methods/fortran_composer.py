@@ -8,25 +8,18 @@ from functools import lru_cache
 
 import numpy as np
 
-from src.build.compiler_options import enabled_option, native_option_slug
+from src.build.compiler_options import native_build_flags, native_option_slug
 from src.build.fortran import build_fortran_kernel
 from src.methods.native_ctypes import (
     configure_profiled_signatures,
     configure_signatures,
     validate_inputs,
 )
+from src.system.compilers import compiler_definition
 from src.system.cpu import discover_cpu_topology
 
 
 _LOADED_MKL_THREADING_LAYER: str | None = None
-_COMPILED_FORTRAN_COMPILERS = {
-    "gfortran-15",
-    "gfortran-16",
-    "flang-22",
-    "ifx",
-}
-_COMPILED_FORTRAN_OPTIMIZATION_LEVELS = {"O0", "O2", "O3"}
-_COMPILED_FORTRAN_CPU_TARGETS = {"none", "portable", "native"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,15 +229,16 @@ def run_fortran_experimental(
 
 
 def _fortran_naive_spec(options: Mapping[str, str]) -> FortranKernelSpec:
-    compiler = _fortran_naive_compiler(options)
+    compiler = _fortran_compiler(options)
+    flags = native_build_flags(compiler, options)
     option_slug = native_option_slug(options)
     return FortranKernelSpec(
         method_name="fortran_naive",
         build_name=f"naive-{compiler}-{option_slug}",
         source_names=("naive.f90",),
         compiler=compiler,
-        compile_flags=_fortran_openmp_compile_flags(compiler, options),
-        link_flags=_fortran_openmp_link_flags(compiler),
+        compile_flags=flags.compile_flags,
+        link_flags=flags.link_flags,
         dependency=None,
         library_name=f"libgemm_naive_{compiler.replace('-', '_')}_{option_slug}.so",
         symbol_prefix="gemm_naive",
@@ -253,15 +247,16 @@ def _fortran_naive_spec(options: Mapping[str, str]) -> FortranKernelSpec:
 
 
 def _fortran_optimized_spec(options: Mapping[str, str]) -> FortranKernelSpec:
-    compiler = _fortran_naive_compiler(options)
+    compiler = _fortran_compiler(options)
+    flags = native_build_flags(compiler, options)
     option_slug = native_option_slug(options)
     return FortranKernelSpec(
         method_name="fortran_optimized",
         build_name=f"optimized-{compiler}-{option_slug}",
         source_names=("optimized.f90",),
         compiler=compiler,
-        compile_flags=_fortran_openmp_compile_flags(compiler, options),
-        link_flags=_fortran_openmp_link_flags(compiler),
+        compile_flags=flags.compile_flags,
+        link_flags=flags.link_flags,
         dependency=None,
         library_name=(
             f"libgemm_optimized_{compiler.replace('-', '_')}_{option_slug}.so"
@@ -272,15 +267,16 @@ def _fortran_optimized_spec(options: Mapping[str, str]) -> FortranKernelSpec:
 
 
 def _fortran_experimental_spec(options: Mapping[str, str]) -> FortranKernelSpec:
-    compiler = _fortran_naive_compiler(options)
+    compiler = _fortran_compiler(options)
+    flags = native_build_flags(compiler, options)
     option_slug = native_option_slug(options)
     return FortranKernelSpec(
         method_name="fortran_experimental",
         build_name=f"experimental-{compiler}-{option_slug}",
         source_names=("experimental.f90",),
         compiler=compiler,
-        compile_flags=_fortran_openmp_compile_flags(compiler, options),
-        link_flags=_fortran_openmp_link_flags(compiler),
+        compile_flags=flags.compile_flags,
+        link_flags=flags.link_flags,
         dependency=None,
         library_name=(
             f"libgemm_experimental_{compiler.replace('-', '_')}_{option_slug}.so"
@@ -365,83 +361,15 @@ def _cpu_sibling_sets_by_id() -> dict[int, frozenset[int]]:
     }
 
 
-def _fortran_naive_compiler(options: Mapping[str, str]) -> str:
+def _fortran_compiler(options: Mapping[str, str]) -> str:
     compiler = options.get("compiler", "gfortran-15")
-    if compiler not in _COMPILED_FORTRAN_COMPILERS:
+    definition = compiler_definition(compiler)
+    if definition.language != "fortran":
         raise ValueError(
-            f"Unsupported compiled Fortran compiler `{compiler}`. "
-            f"Expected one of {tuple(sorted(_COMPILED_FORTRAN_COMPILERS))}."
+            f"Compiler `{compiler}` targets `{definition.language}`, "
+            "but a Fortran compiler is required."
         )
-    return compiler
-
-
-def _fortran_naive_compile_flags(
-    compiler: str,
-    options: Mapping[str, str],
-) -> tuple[str, ...]:
-    optimization = options.get("optimization", "O3").upper()
-    if optimization not in _COMPILED_FORTRAN_OPTIMIZATION_LEVELS:
-        raise ValueError(
-            f"Unsupported compiled Fortran optimization level `{optimization}`. "
-            f"Expected one of {tuple(sorted(_COMPILED_FORTRAN_OPTIMIZATION_LEVELS))}."
-        )
-
-    cpu_target = options.get("cpu_target", "portable").lower()
-    if cpu_target not in _COMPILED_FORTRAN_CPU_TARGETS:
-        raise ValueError(
-            f"Unsupported compiled Fortran CPU target `{cpu_target}`. "
-            f"Expected one of {tuple(sorted(_COMPILED_FORTRAN_CPU_TARGETS))}."
-        )
-
-    flags = [f"-{optimization}", "-fPIC"]
-    if cpu_target == "portable" and compiler != "ifx":
-        flags.append("-mtune=generic")
-    elif cpu_target == "native":
-        flags.append("-xHost" if compiler == "ifx" else "-march=native")
-    if enabled_option(options, "fast_math"):
-        flags.append("-fp-model=fast=2" if compiler == "ifx" else "-ffast-math")
-    if enabled_option(options, "loop_unroll"):
-        flags.extend(_loop_unroll_flags(compiler))
-    if enabled_option(options, "debug"):
-        flags.extend(_debug_flags(compiler))
-    return tuple(flags)
-
-
-def _fortran_openmp_compile_flags(
-    compiler: str,
-    options: Mapping[str, str],
-) -> tuple[str, ...]:
-    flags = list(_fortran_naive_compile_flags(compiler, options))
-    for openmp_flag in _openmp_parallel_flags(compiler):
-        if openmp_flag not in flags:
-            flags.append(openmp_flag)
-    return tuple(flags)
-
-
-def _fortran_openmp_link_flags(compiler: str) -> tuple[str, ...]:
-    return ("-shared", *_openmp_parallel_flags(compiler))
-
-
-def _openmp_parallel_flags(compiler: str) -> tuple[str, ...]:
-    if compiler == "ifx":
-        return ("-qopenmp",)
-    return ("-fopenmp",)
-
-
-def _loop_unroll_flags(compiler: str) -> tuple[str, ...]:
-    flags: list[str] = []
-    if compiler.startswith("flang"):
-        flags.extend(("-mllvm", "-unroll-threshold=512"))
-    else:
-        flags.append("-funroll-loops")
-    return tuple(flags)
-
-
-def _debug_flags(compiler: str) -> tuple[str, ...]:
-    flags = ["-g"]
-    if not compiler.startswith("flang"):
-        flags.append("-fno-omit-frame-pointer")
-    return tuple(flags)
+    return definition.identifier
 
 
 @lru_cache(maxsize=None)

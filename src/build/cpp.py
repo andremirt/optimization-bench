@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from src.build import report_assembly as native_assembly
+from src.build.compiler_options import compiler_policy
 from src.build.native import (
     build_key as native_build_key,
     clean_stale_builds as native_clean_stale_builds,
@@ -21,6 +22,8 @@ from src.build.report_vectorization import (
     replace_summary_record,
     vectorized_loop_count,
 )
+from src.system.compilers import require_compiler
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_DIR = REPO_ROOT / "src" / "methods" / "cpp"
@@ -257,7 +260,7 @@ def build_cpp_kernel(spec) -> Path:
         dependency_cflags,
         dependency_libs,
     ) = _resolve_build_inputs(spec)
-    report_flags = _vector_report_flags(spec.compiler)
+    report_flags = compiler_policy(spec.compiler).vector_report_flags
     return _build_shared_library(
         source_paths=source_paths,
         build_name=spec.build_name,
@@ -285,7 +288,7 @@ def _build_dir_for_spec(spec) -> Path:
         dependency_cflags,
         dependency_libs,
     ) = _resolve_build_inputs(spec)
-    report_flags = _vector_report_flags(spec.compiler)
+    report_flags = compiler_policy(spec.compiler).vector_report_flags
     build_key = _build_key(
         source_paths=source_paths,
         compiler=compiler,
@@ -299,11 +302,26 @@ def _build_dir_for_spec(spec) -> Path:
 
 
 def _resolve_build_inputs(spec):
-    source_paths = tuple(SOURCE_DIR / source_name for source_name in spec.source_names)
-    compiler = _resolve_program(spec.compiler)
-    compiler_version = _run_text([compiler, "--version"]).splitlines()[0]
+    compiler_status = require_compiler(spec.compiler)
+    if compiler_status.definition.language != "cpp":
+        raise ValueError(
+            f"Compiler `{spec.compiler}` targets "
+            f"`{compiler_status.definition.language}`, "
+            "but the C++ builder requires a C++ compiler."
+        )
+
+    source_paths = tuple(
+        SOURCE_DIR / source_name for source_name in spec.source_names
+    )
     dependency_cflags, dependency_libs = _dependency_flags(spec.dependency)
-    return source_paths, compiler, compiler_version, dependency_cflags, dependency_libs
+
+    return (
+        source_paths,
+        str(compiler_status.path),
+        compiler_status.banner,
+        dependency_cflags,
+        dependency_libs,
+    )
 
 
 def _dependency_flags(dependency: str | None) -> tuple[list[str], list[str]]:
@@ -444,21 +462,6 @@ def _render_ninja(
         ]
     )
     return "\n".join(lines)
-
-
-def _vector_report_flags(compiler_name: str) -> list[str]:
-    normalized_compiler_name = Path(compiler_name).name.lower()
-    if normalized_compiler_name.startswith("g++"):
-        return ["-fopt-info-vec-optimized", "-fopt-info-vec-missed"]
-    if normalized_compiler_name.startswith("clang++"):
-        return [
-            "-Rpass=loop-vectorize",
-            "-Rpass-missed=loop-vectorize",
-            "-Rpass-analysis=loop-vectorize",
-        ]
-    if normalized_compiler_name == "icpx":
-        return ["-qopt-report=5", "-qopt-report-phase=vec"]
-    return []
 
 
 def _write_vector_report_summary(

@@ -1,29 +1,26 @@
 from dataclasses import dataclass
 
+from src.build.compiler_options import (
+    SUPPORTED_NATIVE_CPU_TARGETS,
+    SUPPORTED_NATIVE_OPTIMIZATION_LEVELS,
+    SUPPORTED_NATIVE_TOGGLES,
+)
 from src.matrix.sizes import compute_matrix_sizes_mb
+from src.system.compilers import compiler_definitions
+
 
 SUPPORTED_DTYPES = ("float32", "float64")
 SUPPORTED_MONITORING_PROFILES = ("minimal", "standard", "diagnostic")
 SUPPORTED_AGGREGATION_MODES = ("best", "mean", "median")
-SUPPORTED_FORTRAN_COMPILERS = (
-    "gfortran-15",
-    "gfortran-16",
-    "flang-22",
-    "ifx",
+
+SUPPORTED_FORTRAN_COMPILERS = tuple(
+    definition.identifier
+    for definition in compiler_definitions(language="fortran")
 )
-SUPPORTED_FORTRAN_OPTIMIZATION_LEVELS = ("O0", "O2", "O3")
-SUPPORTED_FORTRAN_CPU_TARGETS = ("none", "portable", "native")
-SUPPORTED_CPP_COMPILERS = (
-    "g++-15",
-    "g++-16",
-    "clang++-22",
-    "icpx",
+SUPPORTED_CPP_COMPILERS = tuple(
+    definition.identifier
+    for definition in compiler_definitions(language="cpp")
 )
-SUPPORTED_CPP_OPTIMIZATION_LEVELS = ("O0", "O2", "O3")
-SUPPORTED_CPP_CPU_TARGETS = ("none", "portable", "native")
-SUPPORTED_NATIVE_OPTIMIZATION_LEVELS = SUPPORTED_FORTRAN_OPTIMIZATION_LEVELS
-SUPPORTED_NATIVE_CPU_TARGETS = SUPPORTED_FORTRAN_CPU_TARGETS
-SUPPORTED_NATIVE_TOGGLES = ("fast-math", "loop-unroll", "debug")
 
 COMPILED_LANGUAGE_METADATA = {
     "fortran": {
